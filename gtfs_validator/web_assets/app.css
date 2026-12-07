@@ -283,7 +283,9 @@ footer { max-width: 1240px; margin: 0 auto; padding: 22px 28px; display: flex; j
 #inspection-dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 300px; overflow: auto; }
 .workspace-tab:disabled, .route-card:disabled { opacity: .55; cursor: default; }
 .schedule-panel { padding: 24px; }
-.schedule-controls { display: grid; grid-template-columns: 1fr 1.25fr minmax(150px, .7fr); gap: 14px; }
+.schedule-controls { display: grid; grid-template-columns: minmax(135px,1fr) minmax(140px,1fr) minmax(180px,1.3fr) minmax(145px,.8fr) auto; align-items:end; gap: 14px; }
+.schedule-controls label { min-width:0; }
+.schedule-controls input, .schedule-controls select { width:100%; min-width:0; }
 .schedule-controls input, .schedule-controls select { display: block; margin-top: 5px; }
 .schedule-month-nav { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 22px 0 12px; }
 .schedule-month-nav h4 { margin: 0; font: 700 clamp(18px, 3vw, 28px)/1.2 Georgia, serif; }
@@ -293,6 +295,8 @@ footer { max-width: 1240px; margin: 0 auto; padding: 22px 28px; display: flex; j
 .schedule-day, .schedule-blank { min-width: 0; background: #f6f5f1; border: 1px solid var(--line); padding: 6px; }
 .schedule-blank { border-color: transparent; background: transparent; }
 .schedule-outside { color: var(--muted); background: #f2f1ed; }
+.schedule-no-match { color:#767b82; background:#f8f8f9; }
+.schedule-no-match strong { display:block; padding:4px 7px; font-weight:400; }
 .schedule-outside strong, .schedule-outside small { display: block; padding: 4px; }
 .schedule-today { border-color: var(--navy); }
 .schedule-today-label { float: right; margin: 4px 0; font-size: 10px; font-weight: 800; color: var(--navy); }
@@ -331,6 +335,9 @@ footer { max-width: 1240px; margin: 0 auto; padding: 22px 28px; display: flex; j
 .schedule-trip-table td { padding: 9px 10px; }
 .schedule-trip-table td:nth-child(3) { min-width: 0; }
 .schedule-route-trips > button { margin-top: 10px; }
+@media (min-width:651px) and (max-width:1000px) {
+  .schedule-controls { grid-template-columns:1fr 1fr; }
+}
 @media (max-width: 650px) {
   .schedule-panel { padding: 16px; }
   .schedule-controls { grid-template-columns: 1fr; }

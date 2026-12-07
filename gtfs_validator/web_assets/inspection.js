@@ -62,7 +62,7 @@ function renderInspection() {
     const inventory=data.inventory || {};
     const categories={};
     for (const finding of validation.findings || [])if (!finding.rule_id.startsWith('PKG')) categories[finding.category]=(categories[finding.category] || 0)+1;
-    target.innerHTML=heading+`<div class="metric-grid">${Object.entries(inventory).map(([name,value])=>`<div class="metric"><strong>${value}</strong><span>${escapeHtml(name.replaceAll('_',' '))}</span></div>`).join('')}</div><p>${data.files.filter(file=>file.present!==false).length} archive members</p><p>${Object.entries(categories).map(([name,value])=>`${value} ${escapeHtml(name)}`).join(' · ')}</p><p>${validation.suppressed_findings ? `${validation.suppressed_findings} additional findings were suppressed by the evidence limit.` : ''}</p><button type="button" data-inspection-section="files">Inspect all files</button> <button type="button" data-inspection-section="routes">Inspect routes and variations</button> <button type="button" data-inspection-section="findings">Review findings</button>`;
+    target.innerHTML=heading+`<div class="metric-grid">${Object.entries(inventory).map(([name,value])=>`<div class="metric"><strong>${value}</strong><span>${escapeHtml(name.replaceAll('_',' '))}</span></div>`).join('')}</div><p>${data.files.filter(file=>file.present!==false).length} archive members</p><p>${Object.entries(categories).map(([name,value])=>`${value} ${escapeHtml(name)}`).join(' · ')}</p><p>${validation.suppressed_findings ? `${validation.suppressed_findings} additional findings were suppressed by the evidence limit.` : ''}</p><button type="button" data-inspection-section="files">Inspect all files</button> <button type="button" data-inspection-section="routes">Inspect routes and variations</button> <button type="button" data-inspection-section="findings">Review findings</button> <button type="button" data-inspection-validation>MobilityData validation</button>`;
     if (data.hastus_diagnostics)target.innerHTML+='<button type="button" data-inspection-section="diagnostics">HASTUS export diagnostics</button>';
   } else if (view==='diagnostics') {
     target.innerHTML=heading+renderHastusDiagnostics(data.hastus_diagnostics);
@@ -145,6 +145,7 @@ async function inspectionOpenViewer(source, options={}) {
 async function openInspectionFinding(index,opener=null) {
   const finding=inspectionData[inspectionSource]?.validation?.findings[index];
   if (!finding)return;
+  if (finding.context?.duplicate_routes) {openValidationEvidence({...finding,source:inspectionSource},opener);return;}
   if (finding.context?.diagnostic_message!==undefined) {openDiagnostic('message',String(finding.context.diagnostic_message),opener);return;}
   const source=inspectionSource;const request=++inspectionEvidenceRequest;
   inspectionOpener=opener;
@@ -175,6 +176,7 @@ function inspectionAction(event) {
   else if (button.dataset.diagnosticGroup!==undefined)openDiagnostic('group',button.dataset.diagnosticGroup,button);
   else if (button.dataset.diagnosticMessage!==undefined)openDiagnostic('message',button.dataset.diagnosticMessage,button);
   else if (button.dataset.diagnosticMore!==undefined) {diagnosticTripLimit+=100;openDiagnostic('group',button.dataset.diagnosticMore,null,true);}
+  else if (button.dataset.inspectionValidation!==undefined) {selectValidation(inspectionSource);document.querySelector('.workspace-tab[data-view="final"]').click();}
   else if (button.dataset.inspectionFinding!==undefined)openInspectionFinding(Number(button.dataset.inspectionFinding),button);
   else if (button.dataset.inspectionPrevious!==undefined) {inspectionFindingLimit=Math.max(25,inspectionFindingLimit-25);renderInspection();}
   else if (button.dataset.inspectionMore!==undefined) {inspectionFindingLimit+=25;renderInspection();}

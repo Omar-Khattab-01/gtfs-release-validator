@@ -104,3 +104,37 @@ test('A failed or unchecked file cannot appear green just because its count is z
   assert.equal('error',vm.runInContext('agencyFileState(failed).state',context));
   assert.equal('unchecked',vm.runInContext('agencyFileState({}).state',context));
 });
+
+test('Validation selects a supplied source without a final export and exports only that source',()=>{
+  const {node,document}=dom();const context=vm.createContext({document,escapeHtml:escape});
+  const script=read('workspace.js');vm.runInContext(script.slice(script.indexOf('let finalPayload')),context);
+  const validation=code=>({mobility:{status:'complete',counts:{WARNING:1},notices:[{code,severity:'WARNING',totalNotices:1}]},technical:{status:'complete',findings:[]},agency:{status:'not_requested'}});
+  context.payload={id:'sources',validations:{cad:validation('CAD issue'),hastus:validation('HASTUS issue'),rail:validation('Rail issue')}};
+  vm.runInContext('renderFinalValidation(payload)',context);
+  assert.ok(node('#final-content').innerHTML.includes('CAD issue'));
+  assert.ok(!node('#final-content').innerHTML.includes('data-final-engine="agency"'));
+  assert.ok(node('#final-content').innerHTML.includes('mobility-report.html?source=cad'));
+  node('#validation-source').value='hastus';node('#validation-source').onchange();
+  const html=node('#final-content').innerHTML;
+  assert.ok(html.includes('HASTUS issue'));assert.ok(!html.includes('CAD issue'));
+  assert.ok(html.includes('validation.json?source=hastus'));
+  assert.ok(node('#validation-source').innerHTML.includes('HASTUS rail'));
+});
+
+test('Canonical paired row evidence stays in the chosen source; duplicate-number evidence shows both full records',()=>{
+  const {node,document}=dom();
+  const context=vm.createContext({document,escapeHtml:escape,sourceCard:(label,record)=>`<h3>${escape(label)}</h3><pre>${escape(JSON.stringify(record))}</pre>`});
+  vm.runInContext(read('evidence.js'),context);
+  context.notice={source:'hastus',title:'Duplicate',notice:{code:'duplicate_route_name',sampleNotices:[{routeId1:'a',routeId2:'b',csvRowNumber1:2,csvRowNumber2:37}]}};
+  vm.runInContext('openValidationEvidence(notice)',context);
+  let html=node('#evidence-body').innerHTML;
+  assert.equal(2,(html.match(/data-evidence-source="hastus"/g)||[]).length);
+  assert.ok(html.includes('data-evidence-row="37"'));
+  assert.ok(html.includes('data-evidence-file="routes.txt"'));
+  context.finding={source:'cad',title:'Number reused',context:{duplicate_routes:[{row:2,trip_count:12,record:{route_id:'a',route_short_name:'19',route_long_name:'Town',route_color:'FFFFFF'}},{row:3,trip_count:4,record:{route_id:'b',route_short_name:'19',route_long_name:'<script>',route_color:'123456'}}]}};
+  vm.runInContext('openValidationEvidence(finding)',context);
+  html=node('#evidence-body').innerHTML;
+  assert.ok(html.includes('12 trips'));assert.ok(html.includes('4 trips'));
+  assert.ok(html.includes('data-evidence-route="a"'));assert.ok(html.includes('data-evidence-route="b"'));
+  assert.ok(html.includes('123456'));assert.ok(!html.includes('<script>'));
+});

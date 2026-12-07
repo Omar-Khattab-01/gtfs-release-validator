@@ -54,18 +54,44 @@ def _matching_routes(index, search):
     return {route['route_id']: route for route in sorted(routes, key=_route_key)}
 
 
-def _day_rows(index, start, end, search):
+def calendar_catalog(index):
+    first, last = service_bounds(index)
+    counts = Counter(trip.get('service_id','') for trip in index.small_tables.get('trips.txt', []))
+    ids = set(counts)
+    for name in ('calendar.txt','calendar_dates.txt'):
+        if name in index.columns:
+            ids.update(row.get('service_id','') for row in index.rows(name))
+    return {'first_date':first.isoformat(),'last_date':last.isoformat(),
+            'routes':sorted(index.small_tables.get('routes.txt', []),key=_route_key),
+            'services':[{'service_id':sid,'trip_count':counts[sid]} for sid in sorted(ids,key=_sequence) if sid]}
+
+
+def _filter_dates(index, search, service_id, services):
+    ids = set(services)
+    if search.strip():
+        routes = _matching_routes(index, search)
+        ids &= {trip.get('service_id','') for trip in index.small_tables.get('trips.txt', []) if trip.get('route_id') in routes}
+    if service_id:
+        ids &= {service_id}
+    return set().union(*(services[sid] for sid in ids))
+
+
+def _day_rows(index, start, end, search, service_id='', services=None):
     routes = _matching_routes(index, search)
-    services, _ = _services(index, (start, end))
+    if services is None:
+        services, _ = _services(index, (start, end))
     days = defaultdict(set)
-    for service_id, dates in services.items():
+    for sid, dates in services.items():
+        if service_id and sid != service_id:
+            continue
         for day in dates:
-            days[day].add(service_id)
+            if start.isoformat() <= day <= end.isoformat():
+                days[day].add(sid)
     changes = defaultdict(dict)
     if 'calendar_dates.txt' in index.columns:
         for row in index.rows('calendar_dates.txt'):
             day = _date(row.get('date'))
-            if day and start <= day <= end:
+            if day and start <= day <= end and (not service_id or row.get('service_id') == service_id):
                 changes[day.isoformat()][row['service_id']] = row.get('exception_type')
 
     by_service = defaultdict(Counter)
@@ -98,23 +124,36 @@ def _day_rows(index, start, end, search):
             group['route_count'] = len(group['routes'])
             for key in ('service_ids', 'added', 'removed'):
                 group[key] = sorted(group[key], key=_sequence)
-        result.append({'date': day, 'groups': groups})
+        matches = bool(route_counts) if search.strip() or not service_id else service_id in days[day]
+        result.append({'date': day, 'groups': groups, 'active_service_ids':sorted(days[day],key=_sequence),
+                       'matches_filter':matches})
     return result
 
 
-def calendar_month(index, month, search):
+def calendar_month(index, month='', search='', service_id=''):
     first, last = service_bounds(index)
-    selected = date.fromisoformat(month + '-01') if month else min(max(date.today(), first), last).replace(day=1)
+    services, _ = _services(index, None)
+    filtered = bool(search.strip() or service_id)
+    matching = sorted(_filter_dates(index, search, service_id, services)) if filtered else []
+    reference = min(max(date.today(), first), last)
+    if not month and matching and not any(day[:7] == reference.isoformat()[:7] for day in matching):
+        future = next((day for day in matching if day >= reference.isoformat()), None)
+        reference = date.fromisoformat(future or matching[-1])
+    selected = date.fromisoformat(month + '-01') if month else reference.replace(day=1)
     end = selected.replace(day=monthrange(selected.year, selected.month)[1])
-    days = _day_rows(index, selected, end, search)
+    days = _day_rows(index, selected, end, search, service_id, services)
     for item in days:
         for group in item['groups'].values():
             del group['routes']
-    return {'month': selected.isoformat()[:7], 'first_date': first.isoformat(), 'last_date': last.isoformat(), 'days': days}
+    return {'month':selected.isoformat()[:7], 'first_date':first.isoformat(), 'last_date':last.isoformat(), 'days':days,
+            'filtered':filtered,'search':search,'service_id':service_id,
+            'matching_dates':[item['date'] for item in days if item['matches_filter']],
+            'matching_months':sorted({day[:7] for day in matching}) if filtered else None,
+            'first_matching_date':matching[0] if matching else None,'last_matching_date':matching[-1] if matching else None}
 
 
-def calendar_day(index, day, search):
-    return _day_rows(index, day, day, search)[0]
+def calendar_day(index, day, search='', service_id=''):
+    return _day_rows(index, day, day, search, service_id)[0]
 
 
 def route_schedule(index, day, route_id, service_id=''):

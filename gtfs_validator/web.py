@@ -35,7 +35,7 @@ from .missing_reports import missing_report, variation_evidence, export_excel, p
 from .inspection import add_inspections
 from .source_final import compare_source_final
 from .hastus_diagnostics import export_trips
-from .schedule import calendar_day, calendar_month, calendar_trips, service_bounds
+from .schedule import calendar_day, calendar_month, calendar_trips, service_bounds, calendar_catalog
 from .headways import route_headways
 from .file_picker import pick_file
 from .packaging import packaging_report
@@ -68,6 +68,8 @@ class Job:
     mobility_jar: str = ""
     sort_reference: str = ""
     final_validation: dict | None = None
+    validations: dict = field(default_factory=dict)
+    mobility_folders: dict = field(default_factory=dict)
     mobility_folder: Any = None
     index_status: list = field(default_factory=list)
     error: str | None = None
@@ -91,6 +93,7 @@ class Job:
                 "elapsed_seconds": round(time.monotonic()-self.started_at, 1) if self.started_at and self.status == "running" else self.elapsed_seconds,
                 "error": self.error,
                 "final_validation": self.final_validation if include_report and self.status == "complete" else None,
+                "validations": self.validations if include_report and self.status == "complete" else None,
                 "index_status": self.index_status,
                 "audit_cache_status": self.audit_cache_status,
             }
@@ -126,7 +129,8 @@ def _run_job(job: Job) -> None:
                     with job.lock:
                         job.index_status = statuses
                         job.report = saved['report']
-                        job.final_validation = saved.get('final_validation')
+                        job.validations = saved.get('validations', {})
+                        job.final_validation = job.validations.get('final')
                         job.audit_cache_status = 'Reused saved audit: unchanged inputs/settings, same validation day.'
                         job.status, job.progress = 'complete', 'Ready — reopened saved audit'
                         job.progress_percent = 100
@@ -203,35 +207,55 @@ def _run_job(job: Job) -> None:
                 except (OSError,ValueError,KeyError,sqlite3.Error) as exc:
                     report.stats.setdefault('source_final',{})[source]={'status':'failed','message':str(exc),'routes':[]}
                     report.add('INS021','error','Source → final','Source comparison could not complete',str(exc),context={'inspection_source':source})
-        if job.final_path:
-            technical = report.stats.pop("final_technical_findings", None)
-            if technical is None:
-                technical = [item.to_dict() for item in report.findings]
-            final = {"technical": {"status": "complete", "counts": {level: sum(item["severity"] == level for item in technical) for level in ("blocker", "error", "warning", "info")},
-                                  "findings": technical},
-                     "agency": {"status": "not_requested"}, "mobility": {"status": "not_requested"}}
-            for engine, enabled in (("mobility", job.run_mobility), ("agency", job.run_agency)):
-                if not enabled:
-                    continue
-                with job.lock:
-                    job.progress = "MobilityData validation" if engine == "mobility" else "OC Transpo validation"
-                    job.progress_percent = 86 if engine == "mobility" else 92
-                try:
-                    if engine == "agency":
-                        result = agency_checks(job.final_path, job.validation_date, job.release_policy, job.sort_reference)
-                    else:
-                        result, job.mobility_folder = mobility_checks(job.final_path, job.validation_date, job.mobility_jar)
-                    final[engine] = result
-                    errors = result.get("counts", {}).get("errors", result.get("counts", {}).get("ERROR", 0))
-                    warnings = result.get("counts", {}).get("warnings", result.get("counts", {}).get("WARNING", 0))
-                    if result["status"] != "complete" or errors or warnings:
-                        report.add("FINAL001", "error" if errors else "warning", "Final validation", f"{engine} final-feed validation requires review",
-                                   result.get("message", f"{errors} errors, {warnings} warnings. Open the Final GTFS validation tab."), context={"engine": engine})
-                except Exception as exc:
-                    final[engine] = {"status": "failed", "message": str(exc)}
-                    report.add("FINAL001", "warning", "Final validation", f"{engine} checks could not complete", str(exc), context={"engine": engine})
-            job.final_validation = final
-            report.finish()
+        final_technical = report.stats.pop('final_technical_findings', None)
+        sources = [('cad','CleverCAD',job.clevercad_path),('hastus','HASTUS bus',job.hastus_path),
+                   ('rail','HASTUS rail',job.rail_path),('final','Final GTFS',job.final_path)]
+        supplied_sources = [(source,label,path) for source,label,path in sources if path]
+        for position,(source,label,path) in enumerate(supplied_sources):
+            inspection = report.stats.get('individual_feeds', {}).get(source, {})
+            findings = final_technical if source == 'final' and final_technical is not None else inspection.get('validation', {}).get('findings', [])
+            validation = {'technical': {'status': 'complete' if inspection.get('status') == 'complete' else 'failed',
+                          'counts': {level: sum(item['severity'] == level for item in findings)
+                                     for level in ('blocker','error','warning','info')}, 'findings': findings},
+                          'agency': {'status':'not_requested'}, 'mobility': {'status':'not_requested'}}
+            job.validations[source] = validation
+            if not job.run_mobility:
+                continue
+            with job.lock:
+                job.progress = f'MobilityData validation: {label} ({position+1} of {len(supplied_sources)})'
+                job.progress_percent = 85 + int(9*position/len(supplied_sources))
+            try:
+                result, folder = mobility_checks(path, job.validation_date, job.mobility_jar)
+                result = {**result, 'source': source, 'source_label': label, 'source_path': path}
+                job.mobility_folders[source] = folder
+                if source == 'final':
+                    job.mobility_folder = folder
+            except Exception as exc:
+                result = {'status':'failed','message':str(exc),'source':source,'source_label':label}
+            validation['mobility'] = result
+            errors = result.get('counts', {}).get('ERROR', 0)
+            warnings = result.get('counts', {}).get('WARNING', 0)
+            if result.get('status') != 'complete' or errors or warnings:
+                report.add('FINAL001' if source == 'final' else 'MOB001', 'error' if errors else 'warning',
+                           'Validation', f'{label}: MobilityData validation requires review',
+                           result.get('message', f'{errors} errors, {warnings} warnings. Open Validation for this export.'),
+                           context={'engine':'mobility','validation_source':source})
+        if job.final_path and job.run_agency:
+            with job.lock:
+                job.progress, job.progress_percent = 'OC Transpo validation', 95
+            try:
+                result = agency_checks(job.final_path, job.validation_date, job.release_policy, job.sort_reference)
+                job.validations['final']['agency'] = result
+                errors, warnings = result.get('counts', {}).get('errors',0), result.get('counts', {}).get('warnings',0)
+                if result.get('status') != 'complete' or errors or warnings:
+                    report.add('FINAL001','error' if errors else 'warning','Validation','OC Transpo validation requires review',
+                               result.get('message', f'{errors} errors, {warnings} warnings. Open Validation.'),
+                               context={'engine':'agency','validation_source':'final'})
+            except Exception as exc:
+                job.validations['final']['agency'] = {'status':'failed','message':str(exc)}
+                report.add('FINAL001','warning','Validation','OC Transpo validation could not complete',str(exc),
+                           context={'engine':'agency','validation_source':'final'})
+        job.final_validation = job.validations.get('final')
         report.finish()
         with job.lock:
             job.report = report.to_dict()
@@ -381,7 +405,10 @@ class ValidatorHandler(BaseHTTPRequestHandler):
                     return self._json(HTTPStatus.BAD_REQUEST, {'error': 'This export was not supplied'})
                 try:
                     index = get_index(feed_path)
+                    if query.get('catalog') == ['1']:
+                        return self._json(HTTPStatus.OK, calendar_catalog(index))
                     search = query.get('search', [''])[0]
+                    service_id = query.get('service_id', [''])[0]
                     day_text = query.get('date', [''])[0]
                     route_id = query.get('route_id', [''])[0]
                     if day_text:
@@ -389,9 +416,9 @@ class ValidatorHandler(BaseHTTPRequestHandler):
                         if route_id:
                             data = calendar_trips(index, day, route_id, query.get('service_id', [''])[0])
                         else:
-                            data = calendar_day(index, day, search)
+                            data = calendar_day(index, day, search, service_id)
                     else:
-                        data = calendar_month(index, query.get('month', [''])[0], search)
+                        data = calendar_month(index, query.get('month', [''])[0], search, service_id)
                     return self._json(HTTPStatus.OK, data)
                 except (OSError, ValueError, KeyError, csv.Error, sqlite3.Error, zipfile.BadZipFile) as exc:
                     return self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {'error': f'Could not read the schedule calendar: {exc}'})
@@ -441,11 +468,21 @@ class ValidatorHandler(BaseHTTPRequestHandler):
                     return self._json(HTTPStatus.UNPROCESSABLE_ENTITY,{'error':f'Could not build source-only report: {exc}'})
             if len(parts) == 4 and parts[3] == "final-validation.json":
                 return self._download(json.dumps(job.public().get("final_validation"), ensure_ascii=False, indent=2).encode(), "final-validation.json", "application/json")
-            if len(parts) == 4 and parts[3] == "mobility-report.html":
-                result = (job.final_validation or {}).get("mobility", {})
-                if result.get("status") != "complete":
-                    return self._json(HTTPStatus.NOT_FOUND, {"error": "MobilityData report not available"})
-                return self._download(offline_mobility_report(result), "mobility-report.html", "text/html; charset=utf-8")
+            if len(parts) == 4 and parts[3] in {'validation.json','validations.json','mobility-report.html'}:
+                if job.status != 'complete':
+                    return self._json(HTTPStatus.CONFLICT, {'error':'Validation is not complete'})
+                source = parse_qs(parsed_url.query).get('source', ['final'])[0]
+                if parts[3] == 'validations.json':
+                    return self._download(json.dumps(job.validations,ensure_ascii=False,indent=2).encode(), 'validations.json','application/json')
+                validation = job.validations.get(source)
+                if not validation:
+                    return self._json(HTTPStatus.NOT_FOUND, {'error':'Validation for this export is not available'})
+                if parts[3] == 'validation.json':
+                    return self._download(json.dumps(validation,ensure_ascii=False,indent=2).encode(), f'{source}-validation.json','application/json')
+                result = validation.get('mobility', {})
+                if result.get('status') != 'complete':
+                    return self._json(HTTPStatus.NOT_FOUND, {'error':'MobilityData report not available'})
+                return self._download(offline_mobility_report(result), f'{source}-mobility-report.html','text/html; charset=utf-8')
             if len(parts) == 4 and parts[3] == "viewer":
                 query = parse_qs(parsed_url.query)
                 get = lambda key, default="": str((query.get(key) or [default])[0])

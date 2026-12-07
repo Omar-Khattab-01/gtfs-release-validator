@@ -7,7 +7,7 @@ import re
 import sqlite3
 import tempfile
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator
@@ -560,6 +560,27 @@ def _process_stop_times(
     report.files.setdefault(file_name, {})["rows"] = row_count
 
 
+def _check_duplicate_route_numbers(routes, agencies, trips, report):
+    groups = defaultdict(list)
+    agency_ids = {row.get('agency_id','').strip() for row in agencies}
+    default_agency = next(iter(agency_ids)) if len(agency_ids) == 1 else ''
+    counts = Counter(trip.get('route_id','').strip() for trip in trips)
+    for row_number, route in enumerate(routes, 2):
+        number = route.get('route_short_name','').strip()
+        if number:
+            key = (route.get('agency_id','').strip() or default_agency, route.get('route_type','').strip(), number.casefold())
+            groups[key].append({'row':row_number,'record':route,'trip_count':counts[route.get('route_id','').strip()]})
+    for (agency, mode, _), records in groups.items():
+        ids = list(dict.fromkeys(item['record'].get('route_id','').strip() for item in records))
+        if len(ids) < 2:
+            continue
+        number = records[0]['record']['route_short_name'].strip()
+        report.add('RTE001','warning','Agency review','Different route IDs share a route number',
+                   f'Route {number} uses {len(ids)} route IDs in the same agency and route type: {", ".join(ids)}. Review the route definitions.',
+                   file='routes.txt',row=records[0]['row'],key=number,observed=', '.join(ids),
+                   context={'route_short_name':number,'agency_id':agency,'route_type':mode,'route_ids':ids,'duplicate_routes':records})
+
+
 def validate_feed(path: str | Path, profile: str = "oc-transpo") -> ValidationReport:
     source = Path(path).expanduser().resolve()
     report = ValidationReport(source_path=str(source), profile=profile)
@@ -612,6 +633,7 @@ def validate_feed(path: str | Path, profile: str = "oc-transpo") -> ValidationRe
         trip_ids = {row.get("trip_id", "").strip() for row in trip_rows}
         service_ids = {row.get("service_id", "").strip() for row in calendar_rows + calendar_date_rows}
         _check_routes(route_rows, report)
+        _check_duplicate_route_numbers(route_rows, tables['agency.txt'], trip_rows, report)
         _check_stops(stop_rows, stop_ids, stop_types, report)
 
         for row_number, row in enumerate(trip_rows, start=2):

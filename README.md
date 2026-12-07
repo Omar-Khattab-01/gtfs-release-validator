@@ -13,18 +13,19 @@ The application brings together individual feed inspection, CleverCAD and HASTUS
 - Compare source trips with a final feed, including operating dates, times, boarding rules, and shape geometry.
 - Inspect rail exports separately and compare them with the final feed.
 - Read HASTUS export diagnostics alongside the affected routes and trips.
-- Review archive health, core GTFS relationships, agency-specific checks, and optional MobilityData validator results.
+- Review archive health, core GTFS relationships, agency-specific checks, and MobilityData canonical validation for each supplied export.
+- Flag different route IDs sharing a route number within the same agency and route type, with both route records and trip counts available for review.
 - Export findings and supporting records as JSON, CSV, Excel workbooks, and printable reports.
 
 ## Main areas
 
 - **Feeds:** Review each export’s files, routes, findings and source diagnostics. Filter by level and issue type; paged lists and evidence panels keep your place.
-- **Schedule calendar** shows Bus, Line 1, and Lines 2 & 4 by service date. Filter a route to verify its trips, calendar exceptions, and exported colors.
+- **Schedule calendar** shows Bus, Line 1, and Lines 2 & 4 by service date. Type a route number or choose a service ID to see only matching dates; combine both filters to check a specific route's service. Added and removed dates are applied before filtering. Month navigation skips months without matches. Open a matching date to inspect trips and exported colors.
 - **Headways & blocks** calculates departure gaps from `stop_times.txt`. Filter by route, date, direction and variation. Rail defaults to each variation’s actual departure station, including short trips. A terminus-only view remains available for Lines 1, 2 and 4, with Trim activated when served. Station platforms are grouped, and gaps remain separate for each station and direction. Trip rows show their actual origin, variation, shape and block.
 - **Settings** holds validation options, Java/JAR and reference paths, and saved indexes. Export inputs start blank; paste a path or use **Browse**. Use **Manage saved exports** to offload an individual feed's index and related audits or all saved cache data.
 - **Source comparison:** Investigate bus variations and stop mappings with both source records available for context.
 - **Rail review:** Follow rail routes, trips, service calendars, and differences against the final feed.
-- **Validation:** Review MobilityData first, then OC Transpo and GTFS checks. OC Transpo starts with one status card per file: errors, warnings or green when clear. Open a file for its filtered, paged findings and evidence, then return to all files. Calendar checks summarize start timing relative to the selected validation date, inclusive coverage length, and scheduled service days after calendar exceptions. Future and expired exports are flagged; no Friday start or fixed one-month duration is imposed.
+- **Validation:** Choose CleverCAD, HASTUS bus, HASTUS rail, or final GTFS to review that export's MobilityData canonical results and GTFS checks. MobilityData runs sequentially on every supplied export by default, including source-only inspections; the setting can be changed in Settings. Each source has its own JSON and HTML report, with evidence linked to that source. Completed results are saved with the audit and reused when inputs, engines, settings and validation day match. OC Transpo validation is available for the final export and starts with one status card per file: errors, warnings or green when clear. Open a file for its filtered, paged findings and evidence, then return to all files. Calendar checks summarize start timing relative to the selected validation date, inclusive coverage length, and scheduled service days after calendar exceptions. Future and expired exports are flagged; no Friday start or fixed one-month duration is imposed.
 
 - **Packaging:** Review stored ZIP modes separately from extracted modes. Missing Unix metadata and modes such as `0644` or `0666` are accepted; stored `0600` is flagged. **Test extraction** checks a temporary copy without modifying the source. On Windows, Unix permissions are read from ZIP metadata; extracted files use Windows attributes.
 - **Evidence:** Files, trips, route variations and the advanced viewer open in panels. Back restores the previous evidence view; Close returns to the same list and filters.

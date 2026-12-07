@@ -77,8 +77,10 @@
         <p class="quiet">Check scheduled routes by service date. Select a day or a service group to see its routes and trips.</p>
         <div class="schedule-controls">
           <label>Export<select id="schedule-source"></select></label>
-          <label>Find a route<input id="schedule-search" type="search" placeholder="Route number or name"></label>
+          <label>Find a route<input id="schedule-search" type="search" list="schedule-route-options" placeholder="Route number or name"><datalist id="schedule-route-options"></datalist></label>
+          <label>Service ID<select id="schedule-service"><option value="">All service IDs</option></select></label>
           <label>Jump to date<input id="schedule-date" type="date"></label>
+          <button class="button secondary" type="button" id="schedule-reset">Clear filters</button>
         </div>
         <p class="quiet" id="schedule-coverage"></p>
         <div class="schedule-month-nav">
@@ -108,7 +110,7 @@
         <div class="missing-toolbar"><label>Find route or variation<input type="search" id="missing-cad-search" placeholder="Route, destination, shape or variation"></label><a class="button secondary" data-export-missing="cad" data-format="xlsx" download>Export Excel</a><a class="button secondary" data-export-missing="cad" data-format="html" target="_blank" rel="noopener">PDF / print report</a></div>
         <p id="missing-cad-summary" aria-live="polite"></p><div id="missing-cad-list"></div>
       </section>
-      <section class="panel hidden" id="final-view"><h3>Validation</h3><div id="index-summary"></div><div id="final-content"></div></section>
+      <section class="panel hidden" id="final-view"><h3>Validation</h3><div id="index-summary"></div><div class="validation-source-control"><label>Export<select id="validation-source" aria-label="Export to validate"></select></label></div><div id="final-content"></div></section>
       <section class="panel hidden" id="rail-view"><h3>HASTUS rail → final GTFS</h3><p id="rail-summary"></p><div id="rail-routes" class="route-grid"></div><div id="rail-content"></div></section>
       <section class="panel hidden" id="viewer-view">
         <h3>Feed viewer</h3>
@@ -214,8 +216,8 @@
   <dialog id="settings-dialog" aria-labelledby="settings-title"><div class="drawer-header"><h2 id="settings-title">Settings</h2><button type="button" class="close-button" id="close-settings" aria-label="Close settings">×</button></div><div class="settings-body"><p id="settings-status" role="status"></p>        <fieldset class="validation-options"><legend>Validation</legend>
           <label><input type="checkbox" id="save-indexes" checked> Save indexes for faster reopening</label>
           <label><input type="checkbox" id="force-revalidate"> Run fresh checks</label>
-          <label><input type="checkbox" id="run-agency" checked> OC Transpo validation</label>
-          <label><input type="checkbox" id="run-mobility" checked> MobilityData validation</label>
+          <label><input type="checkbox" id="run-agency" checked> OC Transpo validation for the final export</label>
+          <label><input type="checkbox" id="run-mobility" checked> MobilityData canonical validation for every supplied export</label>
           <label>Validation date <input type="date" id="validation-date" required></label>
           <label>MobilityData CLI JAR path <input id="mobility-jar" type="text" placeholder="Optional; otherwise use setup_mobilitydata.bat"></label>
           <label>Route-sort reference CSV <input id="sort-reference" type="text" placeholder="Optional override; your supplied reference is bundled"></label>
@@ -225,7 +227,7 @@
         </fieldset>
 </div></dialog>
   <dialog id="evidence-dialog" aria-labelledby="evidence-title"><div class="drawer-header"><button type="button" class="button secondary" id="evidence-back" hidden>Back</button><h2 id="evidence-title">Evidence</h2><button type="button" class="close-button" id="evidence-close" aria-label="Close evidence and return">×</button></div><div id="evidence-body"></div></dialog>
-  <footer><span>GTFS Validator</span><span>Version 0.18.2</span></footer>
+  <footer><span>GTFS Validator</span><span>Version 0.19.0</span></footer>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/missing-reports.js" defer></script>
   <script src="/assets/inspection.js" defer></script>

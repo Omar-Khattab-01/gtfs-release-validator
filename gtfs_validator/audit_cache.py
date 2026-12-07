@@ -40,7 +40,7 @@ def identity(job, *, verify_sources=False) -> dict:
                 value['dependencies'][name] = importlib.metadata.version(name)
             except importlib.metadata.PackageNotFoundError:
                 value['dependencies'][name] = 'missing'
-    if job.final_path and job.run_mobility:
+    if job.run_mobility:
         value['jar'] = fingerprint(job.mobility_jar or DEFAULT_JAR)
         java = find_java()
         value['java'] = fingerprint(java) if java else None
@@ -65,6 +65,14 @@ def load(value: dict) -> dict | None:
             return None
         if not all(key in report for key in ('counts','files','decision','source_path','tool_version','profile')):
             return None
+        validations = data.get('validations')
+        expected = {key for key,feed in zip(('cad','hastus','final','rail'),value['feeds']) if feed}
+        if not isinstance(validations,dict) or set(validations) != expected:
+            return None
+        if any(not isinstance(engines,dict) or set(engines) != {'technical','agency','mobility'}
+               or any(not isinstance(engine,dict) or engine.get('status') not in {'complete','not_requested'} for engine in engines.values())
+               for engines in validations.values()):
+            return None
         final = data.get('final_validation')
         if value['feeds'][2] and (not isinstance(final,dict) or set(final) != {'technical','agency','mobility'}):
             return None
@@ -83,13 +91,15 @@ def save(value: dict, job) -> str:
         return 'Not saved: an individual feed inspection did not complete; next run will retry.'
     if job.report and job.report.get('stats',{}).get('rail',{}).get('status')=='failed':
         return 'Not saved: rail inspection did not complete; next run will retry.'
+    if any(engine.get('status') not in {'complete','not_requested'} for engines in job.validations.values() for engine in engines.values()):
+        return 'Not saved: a source validation engine did not complete; next run will retry.'
     if job.final_validation and any(engine.get('status') not in {'complete','not_requested'} for engine in job.final_validation.values()):
         return 'Not saved: a validation engine did not complete; next run will retry.'
     if identity(job) != value:
         return 'Not saved: an input changed during validation.'
     path = destination(value)
     path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    data = json.dumps({'identity':value,'report':job.report,'final_validation':job.final_validation},ensure_ascii=False).encode()
+    data = json.dumps({'identity':value,'report':job.report,'final_validation':job.final_validation,'validations':job.validations},ensure_ascii=False).encode()
     existing = sum(item['bytes'] for item in cache_store.entries())
     if len(data) > 128 * 1024**2 or existing + len(data) > cache_store.MAX_BYTES:
         return 'Not saved: saved-result storage budget exceeded.'

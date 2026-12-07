@@ -473,7 +473,7 @@ function renderFindings() {
   loadMore.classList.toggle('hidden', (findingsPage+1)*25 >= filteredFindings.length);
   loadMore.textContent = 'Next';
   list.innerHTML = visible.map(f => {
-    if (f.rule_id === 'FINAL001') return `<article class="finding-card"><input class="finding-select" type="checkbox" aria-label="Select finding ${escapeHtml(f.rule_id)}" data-index="${f._index}" ${selected.has(f._index) ? 'checked' : ''}><button type="button" class="finding-open" data-index="${f._index}"><span class="pill ${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span><h4>${escapeHtml(f.title)}</h4><p>${escapeHtml(f.message)}</p><span>Open Final GTFS validation →</span></button></article>`;
+    if (['FINAL001','MOB001'].includes(f.rule_id)) return `<article class="finding-card"><input class="finding-select" type="checkbox" aria-label="Select finding ${escapeHtml(f.rule_id)}" data-index="${f._index}" ${selected.has(f._index) ? 'checked' : ''}><button type="button" class="finding-open" data-index="${f._index}"><span class="pill ${escapeHtml(f.severity)}">${escapeHtml(f.severity)}</span><h4>${escapeHtml(f.title)}</h4><p>${escapeHtml(f.message)}</p><span>Open validation →</span></button></article>`;
     const [left, right] = previewValues(f);
     const cadVariations = (f.context?.clevercad_variation_ids || [f.context?.clevercad_variation_id]).filter(Boolean).join(', ');
     const hastusVariations = (f.context?.hastus_variation_ids || [f.context?.hastus_variation_id]).filter(Boolean).join(', ');
@@ -587,11 +587,16 @@ async function openDetail(index) {
     openValidationEvidence({...original,source,title:original.title},document.activeElement);
     return;
   }
+  if (finding.context?.duplicate_routes) {
+    openValidationEvidence({...finding,source:'final'},document.activeElement);
+    return;
+  }
   if (finding.rule_id.startsWith('RAIL')) {
     openValidationEvidence({...finding,source:'rail'},document.activeElement);
     return;
   }
-  if (finding.rule_id === 'FINAL001') {
+  if (['FINAL001','MOB001'].includes(finding.rule_id)) {
+    selectValidation(finding.context?.validation_source || 'final',finding.context?.engine || 'mobility');
     document.querySelector('.workspace-tab[data-view="final"]').click();
     document.querySelector('#final-view').scrollIntoView({block:'start'});
     return;
