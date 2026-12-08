@@ -35,6 +35,8 @@ The application also includes my [GTFS Viewer](https://github.com/Omar-Khattab-0
 
 On Windows, extract an update into a fresh folder and run `start_windows.bat` there. The launcher prints the version and application folder. If the usual port is occupied, it opens this copy on a free local port; use the newly opened browser tab. The version is shown in the footer. You can carry over `.local-tools` to retain the MobilityData JAR; saved Java settings remain in your user settings and do not select the app version.
 
+On each new Windows device, run `configure_java.bat` once and paste the Eclipse folder containing `eclipse.exe` (or the bundled `java.exe` path). Then run `setup_mobilitydata.bat` and `start_windows.bat`. The tool checks for Java 17 or newer before starting MobilityData. It uses a saved Java choice first, then `JAVA_HOME` / `JDK_HOME`, then Java on PATH. An old system Java is reported with setup instructions. Copying `.local-tools` carries the validator JAR, but the Java selection must be configured on the new device.
+
 ## Review limits
 
 I designed the tool to make evidence easier to inspect, rather than treat every difference as a confirmed service defect. An unpaired variation needs review; it does not by itself prove that service is missing. Agency-specific expectations are shown separately from GTFS requirements.
