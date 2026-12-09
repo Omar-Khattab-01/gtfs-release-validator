@@ -42,7 +42,7 @@ class ValidationReport:
     stats: dict[str, Any] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     suppressed_findings: int = 0
-    max_findings: int = 10_000
+    max_findings: int | None = 10_000
 
     def add(
         self,
@@ -53,7 +53,7 @@ class ValidationReport:
         message: str,
         **details: Any,
     ) -> None:
-        if len(self.findings) >= self.max_findings:
+        if self.max_findings is not None and len(self.findings) >= self.max_findings:
             self.suppressed_findings += 1
             return
         self.findings.append(

@@ -78,7 +78,8 @@ def _models(index,route_ids,translation):
 
 def audit_rail(rail_path,final_path,cad_path,bus_path,report):
     source = get_index(rail_path)
-    source_checks = validate_feed(rail_path,profile='source-inspection')
+    source_checks = (validate_feed(rail_path,profile='source-inspection',max_findings=None) if report.max_findings is None
+                     else validate_feed(rail_path,profile='source-inspection'))
     for finding in source_checks.findings:
         report.add('RAIL001',finding.severity,'Rail validation',finding.title,finding.message,
                    file='HASTUS rail:'+str(finding.file or ''),row=finding.row,key=finding.key,

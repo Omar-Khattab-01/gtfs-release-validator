@@ -19,7 +19,7 @@ function editFriendlyBusy(busy){
   editElement('use-dates').disabled=busy||!editState.calendarDates.size;
   editElement('manage-remove').disabled=busy||!editState.manageSelected.size;
   editElement('day-add-button').disabled=dayBusy||!editState.dayData||!editElement('day-add-service').value||!editState.focusDates.length||editDayAlreadyActive(editElement('day-add-service').value);
-  editElement('day-progress').classList.toggle('hidden',!busy);
+  editElement('day-progress').classList.toggle('hidden',!busy||editState.generating);
   for(const node of document.querySelectorAll('[data-edit-day-action]'))node.disabled=dayBusy;
   for(const node of document.querySelectorAll('[data-edit-manage-id], #editor-confirm-removal'))node.disabled=busy;
   for(const id of ['day-scope','day-add-service'])editElement(id).disabled=dayBusy;

@@ -5,13 +5,18 @@ const path=require('node:path');
 const vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../gtfs_validator/web_assets/editor.js'),'utf8');
 const friendly=fs.readFileSync(path.join(__dirname,'../gtfs_validator/web_assets/editor-ui.js'),'utf8');
+const output=fs.readFileSync(path.join(__dirname,'../gtfs_validator/web_assets/editor-output.js'),'utf8');
+const validation=fs.readFileSync(path.join(__dirname,'../gtfs_validator/web_assets/editor-validation.js'),'utf8');
 const escape=value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 function setup(){
-  const nodes={};const node=id=>nodes[id] ||= {value:'',innerHTML:'',textContent:'',disabled:false,events:{},style:{},selectedOptions:[],options:[],
-    classList:{add(){},remove(){},toggle(){}},addEventListener(type,fn){this.events[type]=fn;},
-    insertAdjacentHTML(){},replaceChildren(){this.innerHTML='';},querySelectorAll(){return[];},querySelector(){return{};},setAttribute(){},showModal(){this.open=true;},close(){this.open=false;},scrollIntoView(){}};
-  const context=vm.createContext({document:{getElementById:node,querySelector:node,querySelectorAll:()=>[]},escapeHtml:escape,crypto:{randomUUID:()=> 'operation-1'},setTimeout,clearTimeout});
-  vm.runInContext(source,context);vm.runInContext(friendly,context);return {context,node};
+  const nodes={};const node=id=>{
+    if(nodes[id])return nodes[id];const classes=new Set();
+    return nodes[id]={value:'',innerHTML:'',textContent:'',disabled:false,events:{},style:{},selectedOptions:[],options:[],attributes:{},
+      classList:{add(...items){items.forEach(item=>classes.add(item));},remove(...items){items.forEach(item=>classes.delete(item));},toggle(item,force){const present=force??!classes.has(item);present?classes.add(item):classes.delete(item);return present;},contains(item){return classes.has(item);}},addEventListener(type,fn){this.events[type]=fn;},
+      insertAdjacentHTML(){},replaceChildren(){this.innerHTML='';},querySelectorAll(){return[];},querySelector(){return{};},setAttribute(key,value){this.attributes[key]=String(value);},removeAttribute(key){delete this.attributes[key];},showModal(){this.open=true;},close(){this.open=false;},scrollIntoView(){},click(){this.clicked=true;return this.events.click?.();}};
+  };
+  const context=vm.createContext({document:{getElementById:node,querySelector:node,querySelectorAll:()=>[]},escapeHtml:escape,crypto:{randomUUID:()=> 'operation-1'},TextEncoder,URLSearchParams,setTimeout,clearTimeout});
+  vm.runInContext(source,context);vm.runInContext(friendly,context);vm.runInContext(output,context);vm.runInContext(validation,context);return {context,node};
 }
 
 test('Editor range selection is inclusive, respects weekdays/exclusions, and crosses DST without shifting dates',()=>{
@@ -94,4 +99,84 @@ test('The day picker prevents adding a schedule already active on every selected
   node('editor-day-add-service').value='SPECIAL';vm.runInContext('editFriendlyBusy(false)',context);
   assert.equal(false,node('editor-day-add-button').disabled);
   vm.runInContext('editState.dayLoading=true;editFriendlyBusy(false)',context);assert.equal(true,node('editor-day-add-button').disabled);
+});
+
+test('Generating shows progress immediately, blocks duplicate clicks, and announces the verified filename',async()=>{
+  const {context,node}=setup();let resolveStart;let requests=0;
+  const artifact={path:'/tmp/test-only.zip',filename:'Custom export.zip',revision:'reviewed'};
+  context.fetch=async url=>{
+    if(url.endsWith('/generate')){requests++;return new Promise(resolve=>resolveStart=resolve);}
+    return {ok:true,json:async()=>({status:'complete',revision:'reviewed',artifact})};
+  };
+  vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'reviewed'};editState.operations=[{id:'keep',type:'calendar'}];editState.dirty=false",context);
+  node('editor-output-name').value='Custom export';const pending=vm.runInContext('editGenerate()',context);
+  assert.equal(true,node('editor-generate').disabled);assert.equal(true,node('editor-output-name').disabled);
+  assert.equal('Creating verified ZIP…',node('editor-generate').textContent);assert.equal('true',node('editor-output-panel').attributes['aria-busy']);
+  assert.equal(false,node('editor-generation-progress').classList.contains('hidden'));assert.equal(undefined,node('editor-generation-meter').attributes.value);
+  await vm.runInContext('editGenerate()',context);assert.equal(1,requests);
+  resolveStart({ok:true,json:async()=>({id:'workspace'})});await pending;
+  assert.equal('complete',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/ZIP created and verified.*Custom export.zip/);
+  assert.match(node('editor-downloads').innerHTML,/Download Custom export.zip/);assert.equal(false,node('editor-generate').disabled);
+  assert.equal('false',node('editor-output-panel').attributes['aria-busy']);assert.equal(1,vm.runInContext('editState.operations.length',context));
+  assert.equal(false,vm.runInContext('editState.dirty',context));
+});
+
+test('ZIP failures are visible at the output controls and retain the previous download and staged edits',async()=>{
+  const {context,node}=setup();
+  vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'reviewed'};editState.operations=[{id:'keep',type:'calendar'}];editState.dirty=false;editOutputArtifact({path:'/tmp/previous.zip',filename:'previous.zip',revision:'reviewed'})",context);
+  const previous=node('editor-downloads').innerHTML;
+  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/generate')?{id:'workspace'}:{status:'failed',revision:'reviewed',error:{message:'Disk is full'}}});
+  await vm.runInContext('editGenerate()',context);
+  assert.equal('failed',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/Disk is full/);
+  assert.match(node('editor-generation-result').innerHTML,/Previous verified ZIP remains available: previous.zip/);assert.equal(previous,node('editor-downloads').innerHTML);
+  assert.equal(false,node('editor-generate').disabled);assert.equal(false,node('editor-output-name').disabled);
+  assert.equal(1,vm.runInContext('editState.operations.length',context));assert.equal(true,vm.runInContext('editState.report.ready',context));
+  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/generate')?{id:'workspace'}:{status:'complete',revision:'reviewed',artifact:{path:'/tmp/recovered.zip',filename:'recovered.zip',revision:'reviewed'}}});
+  node('editor-output-name').value='recovered';node('editor-output-name').events.input();await vm.runInContext('editGenerate()',context);
+  assert.match(node('editor-downloads').innerHTML,/Download recovered.zip/);
+});
+
+test('Custom filename changes validate without invalidating the reviewed GTFS changes',()=>{
+  const {context,node}=setup();vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'reviewed'};editState.dirty=false",context);
+  for(const value of ['a new export','with_underscores.zip','Schedule (Dec 09).ZIP','long_'+'a'.repeat(155)]){
+    node('editor-output-name').value=value;node('editor-output-name').events.input();
+    assert.equal(false,node('editor-generate').disabled,value);assert.equal('',node('editor-output-name-error').textContent);
+    assert.equal(false,vm.runInContext('editState.dirty',context));assert.equal('reviewed',vm.runInContext('editState.report.revision',context));
+  }
+  for(const value of ['../bad.zip','C:\\folder\\file.zip','CON','bad".zip','a'.repeat(190)]){
+    node('editor-output-name').value=value;node('editor-output-name').events.input();assert.equal(true,node('editor-generate').disabled,value);assert.ok(node('editor-output-name-error').textContent);
+  }
+  node('editor-output-name').value='Fixed name';node('editor-output-name').events.input();assert.equal(false,node('editor-generate').disabled);
+  assert.equal('Output filename: Fixed name.zip',node('editor-output-name-hint').textContent);
+});
+
+test('Generation shows measured byte progress for a step and indeterminate progress for unmeasured checks',()=>{
+  const {context,node}=setup();
+  vm.runInContext("editOutputProgress({stage:'Copying the verified ZIP',completed_bytes:1048576,total_bytes:2097152})",context);
+  assert.equal('50',node('editor-generation-meter').attributes.value);assert.equal('1 MB of 2 MB',node('editor-generation-counter').textContent);
+  vm.runInContext("editOutputProgress({stage:'Checking original exports'})",context);
+  assert.equal(undefined,node('editor-generation-meter').attributes.value);assert.equal('Working…',node('editor-generation-counter').textContent);
+});
+
+test('Edited validation shows current SHA and profile, keeps unresolved findings, and opens the existing full audit',async()=>{
+  const {context,node}=setup();const artifact={path:'/tmp/edited.zip',filename:'edited.zip',revision:'revision-A',sha256:'sha-A',validation:{status:'complete',run_id:'edited-audit',role:'final',profile_id:'profile-A',decision:'NEEDS REVIEW',settings:{run_agency:true,run_mobility:false,validation_date:'2026-10-01'},engine_statuses:{technical:'complete',agency:'complete',mobility:'not_requested'},engine_counts:{technical:{error:0,warning:1},agency:{errors:2,warnings:3},mobility:null},issues:[]}};
+  vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'revision-A'};editState.dirty=false",context);
+  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/generate')?{id:'workspace'}:{status:'complete',revision:'revision-A',artifact}});
+  await vm.runInContext('editGenerate()',context);
+  assert.equal('review',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/needs review/);
+  assert.match(node('editor-output-validation').innerHTML,/sha-A/);assert.match(node('editor-output-validation').innerHTML,/profile-A/);
+  assert.match(node('editor-output-validation').innerHTML,/output-validation.json\?revision=revision-A/);assert.match(node('editor-output-validation').innerHTML,/NEEDS REVIEW/);
+  const opened=[];context.poll=async id=>opened.push(id);context.selectValidation=(source,engine)=>opened.push(source);
+  await node('editor-view-output-log').events.click();assert.deepEqual(opened,['edited-audit','final']);
+  vm.runInContext('editMarkDirty()',context);assert.ok(!node('editor-output-validation').innerHTML.includes('sha-A'));assert.ok(!node('editor-output-validation').innerHTML.includes('output-validation.json'));
+});
+
+test('A failed full validator never appears clean while the verified ZIP remains downloadable',async()=>{
+  const {context,node}=setup();const artifact={path:'/tmp/edited.zip',filename:'edited.zip',revision:'revision-A',sha256:'sha-A',validation:{status:'incomplete',run_id:'failed-audit',role:'final',profile_id:'profile-A',decision:'VALIDATION INCOMPLETE',settings:{run_agency:true,run_mobility:false},engine_statuses:{technical:'complete',agency:'failed',mobility:'not_requested'},engine_counts:{technical:{error:0,warning:0},agency:null,mobility:null},issues:['Agency validator unavailable']}};
+  vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'revision-A'};editState.dirty=false",context);
+  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/generate')?{id:'workspace'}:{status:'complete',revision:'revision-A',artifact}});
+  await vm.runInContext('editGenerate()',context);
+  assert.equal('failed',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/validation incomplete/);
+  assert.match(node('editor-output-validation').innerHTML,/Agency validator unavailable/);assert.match(node('editor-output-validation').innerHTML,/VALIDATION INCOMPLETE/);
+  assert.match(node('editor-output-validation').innerHTML,/<td>failed<\/td><td>—<\/td>/);assert.match(node('editor-downloads').innerHTML,/Download edited.zip/);
 });

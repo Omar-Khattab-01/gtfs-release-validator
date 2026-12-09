@@ -5,9 +5,10 @@ import threading
 import uuid
 
 from .editor import EditorWorkspace
-from .editor_store import EditConflict
+from .editor_store import EditConflict,sha256
 from .editor_ops import catalog,services,day
 from .input_paths import normalize_path
+from . import editor_validation
 
 
 @dataclass
@@ -18,15 +19,23 @@ class EditorTask:
     percent:int=0
     error:dict|None=None
     workspace:object=None
+    generation:dict=field(default_factory=lambda:{'status':'idle'})
+    generation_request:tuple|None=None
+    validation_options:dict=field(default_factory=dict)
+    original_run_id:str=''
+    validation_log:str=''
     lock:object=field(default_factory=threading.RLock)
     def update(self,message,percent):
         with self.lock:self.progress,self.percent=message,percent
+    def generation_update(self,stage,completed=None,total=None):
+        with self.lock:self.generation.update(stage=stage,completed_bytes=completed,total_bytes=total)
     def public(self):
         with self.lock:
             return {'id':self.id,'status':self.status,'progress':self.progress,'percent':self.percent,'error':self.error,
                     'report':self.workspace.report if self.workspace and self.status!='running' else None,
                     'artifact':self.workspace.artifact if self.workspace and self.status!='running' else None,
-                    'destination':self.workspace.destination if self.workspace else None,'source':self.workspace.source if self.workspace else None}
+                    'destination':self.workspace.destination if self.workspace else None,'source':self.workspace.source if self.workspace else None,
+                    'generation':dict(self.generation),'validation_options':dict(self.validation_options),'original_run_id':self.original_run_id}
 
 TASKS={};LOCK=threading.RLock()
 
@@ -39,6 +48,23 @@ def worker(task,action):
         with task.lock:task.status='failed';task.error={'message':str(exc),'details':getattr(exc,'details',{})}
 
 
+def generate_worker(task,revision,filename):
+    previous=task.workspace.artifact
+    try:
+        artifact=task.workspace.generate(revision,filename,progress=task.generation_update)
+        with task.lock:task.workspace.artifact=previous
+        task.generation_update('Validating the edited export with the main validator')
+        validation,log=editor_validation.validate_output(task.workspace,artifact,task.validation_options,task.original_run_id,task.generation_update)
+        artifact={**artifact,'validation':validation}
+        with task.lock:
+            task.workspace.artifact=artifact;task.validation_log=log
+            task.generation.update(status='complete',stage='Edited export ready' if validation['status']=='complete' else 'ZIP ready; validation incomplete',artifact=artifact,error=None)
+    except Exception as exc:
+        with task.lock:
+            task.workspace.artifact=previous
+            task.generation.update(status='failed',stage='ZIP creation failed',error={'message':str(exc),'details':getattr(exc,'details',{})})
+
+
 def get(handler,path,query):
     if not path.startswith('/api/editors/'):return False
     parts=path.strip('/').split('/');task=TASKS.get(parts[2]) if len(parts)>2 else None
@@ -47,6 +73,7 @@ def get(handler,path,query):
     task.lock.acquire()
     try:
         if len(parts)==3:handler._json(200,task.public());return True
+        if parts[3]=='generation':handler._json(200,dict(task.generation));return True
         if task.status=='running' or not task.workspace:raise EditConflict('Wait for the editing workspace to finish its current operation')
         workspace=task.workspace;command=parts[3]
         if command=='catalog':
@@ -75,8 +102,17 @@ def get(handler,path,query):
         elif command=='output.zip':
             if not workspace.artifact or workspace.artifact['revision']!=workspace.revision:raise EditConflict('Generate the current reviewed preview first')
             if value('revision') and value('revision')!=workspace.revision:raise EditConflict('This download belongs to an older preview')
+            if sha256(workspace.artifact['path'])!=workspace.artifact['sha256']:raise EditConflict('The generated ZIP changed after verification. Generate a new verified output.')
             from pathlib import Path
             handler._download_file(Path(workspace.artifact['path']));return True
+        elif command=='output-validation.json':
+            if task.generation['status']=='running':raise EditConflict('Edited export validation is still running. Wait for its current log.')
+            artifact=workspace.artifact;validation=(artifact or {}).get('validation',{})
+            if not artifact or artifact['revision']!=workspace.revision or not task.validation_log:raise EditConflict('Generate the edited ZIP and its current validation log first')
+            for key,expected in [('revision',workspace.revision),('sha256',artifact['sha256']),('profile_id',validation.get('profile_id'))]:
+                if value(key) and value(key)!=expected:raise EditConflict('This validation log belongs to a different output or validation profile')
+            from pathlib import Path
+            handler._download_file(Path(task.validation_log));return True
         else:handler._json(404,{'error':'Unknown editing view'});return True
         handler._json(200,result)
     except (ValueError,KeyError,TypeError,OSError) as exc:handler._json(422,{'error':str(exc),'details':getattr(exc,'details',{})})
@@ -88,9 +124,16 @@ def post(handler,path,payload):
     if path=='/api/editors':
         destination=normalize_path(payload.get('destination_path'))
         if not destination:raise EditConflict('Select a destination ZIP to edit')
+        from .web import _find_job
+        original_id=str(payload.get('original_run_id') or '')
+        original=_find_job(original_id) if original_id else None
+        if original:
+            from pathlib import Path
+            if not any(Path(getattr(original,attribute)).resolve()==Path(destination).resolve() for attribute in editor_validation.ROLES.values() if getattr(original,attribute,'')):original=None
+        validation_options=editor_validation.options(destination,payload,original)
         with LOCK:
             if len(TASKS)>=4:raise EditConflict('Close an existing editing workspace before opening another')
-            task=EditorTask();TASKS[task.id]=task
+            task=EditorTask(validation_options=validation_options,original_run_id=original_id if original else '');TASKS[task.id]=task
         def load():task.workspace=EditorWorkspace(destination,normalize_path(payload.get('source_path')),task.update)
         threading.Thread(target=worker,args=(task,load),daemon=True).start()
         handler._json(202,{'id':task.id});return
@@ -99,16 +142,38 @@ def post(handler,path,payload):
     with task.lock:
         if task.status=='running':raise EditConflict('Wait for the current preview to finish')
         if len(parts)<4:raise EditConflict('Choose a workspace action')
+        requested_options=task.validation_options
+        if parts[3]=='generate' and 'validation_options' in payload:
+            if not isinstance(payload['validation_options'],dict):raise EditConflict('Validation options must be an object')
+            requested_options=editor_validation.options(task.workspace.destination['path'],{'validation_options':{**task.validation_options,**payload['validation_options']}},role=task.validation_options['role'])
+        if task.generation['status']=='running':
+            filename=payload.get('filename','')
+            if isinstance(filename,str):
+                filename=filename.strip()
+                if filename and not filename.lower().endswith('.zip'):filename+='.zip'
+            if parts[3]=='generate' and task.generation_request==(payload.get('revision'),filename,requested_options):
+                handler._json(202,{'id':task.id,'generation':dict(task.generation)});return
+            handler._json(409,{'error':'ZIP generation is in progress. Wait for it to finish before changing the workspace.'});return
         if parts[3]=='close':
             with LOCK:TASKS.pop(task.id,None)
             if task.workspace:task.workspace.folder.cleanup()
             handler._json(200,{'closed':True});return
         if not task.workspace:raise EditConflict('Open a valid editing workspace first')
         if parts[3]=='preview':
+            task.generation={'status':'idle'};task.generation_request=None
+            task.validation_log=''
             task.status='running';task.error=None;task.percent=2
             threading.Thread(target=worker,args=(task,lambda:task.workspace.preview(payload.get('operations',[]))),daemon=True).start()
             handler._json(202,{'id':task.id});return
         if parts[3]=='generate':
-            artifact=task.workspace.generate(payload.get('revision'),payload.get('filename',''))
-            handler._json(200,artifact);return
+            revision,filename=payload.get('revision'),payload.get('filename','')
+            if not isinstance(revision,str) or not isinstance(filename,str):raise EditConflict('Choose a reviewed revision and a text ZIP filename')
+            task.workspace.output_filename(revision,filename)
+            filename=filename.strip()
+            if filename and not filename.lower().endswith('.zip'):filename+='.zip'
+            task.validation_options=requested_options
+            task.generation_request=(revision,filename,dict(requested_options))
+            task.generation={'status':'running','stage':'Preparing ZIP creation','completed_bytes':None,'total_bytes':None,'error':None,'revision':revision,'filename':filename}
+            threading.Thread(target=generate_worker,args=(task,revision,filename),daemon=True).start()
+            handler._json(202,{'id':task.id,'generation':dict(task.generation)});return
     raise EditConflict('Unknown workspace action')

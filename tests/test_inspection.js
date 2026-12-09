@@ -32,7 +32,7 @@ test('HASTUS diagnostics groups shapes, filters messages and opens complete trip
   node('#inspection-section').value='diagnostics';
   const group={id:'0',route_id:'13-373',route:{route_short_name:'13'},direction_id:'0',shape_id:'130097',trip_count:1,headsigns:['Town'],stop_time_count:2,trips_without_stop_times:0,log_lines:[1],trips:[{trip_id:'t1',service_id:'WKD',stop_time_count:2,custom_field:'retained'}]};
   const diagnostics={counts:{missing_shapes:1,affected_trips:1,messages:2,source_review:1,source_errors:0,unknown_messages:1},missing_shapes:[group],rule_inventory:[],
-    log:{status:'present',encoding:'UTF-8',messages:[{line:1,kind:'missing_itinerary',title:'Missing itinerary',raw:'Warning: missing itinerary',source_severity:'Warning',assessment:'confirmed_defect',action:'Repair pattern',route_ids:['13-373'],trip_ids:['t1'],evidence:[]},
+    log:{status:'present',encoding:'UTF-8',resolved_messages:[{line:3,title:'Route colour values missing',raw:'Error: Route 7 is missing its colours. <removed>',source_severity:'Error',resolution:'The referenced route was removed.',evidence:[{original_routes:['rA'],current_routes:[]}]}],messages:[{line:1,kind:'missing_itinerary',title:'Missing itinerary',raw:'Warning: missing itinerary',source_severity:'Warning',assessment:'confirmed_defect',action:'Repair pattern',route_ids:['13-373'],trip_ids:['t1'],evidence:[]},
       {line:2,kind:'unknown',title:'Unknown',raw:'<script>unsafe</script>',source_severity:'Warning',assessment:'source_review',action:'Review',route_ids:[],trip_ids:[],evidence:[]}]}};
   const escape=value=>String(value ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
   const sandbox={URLSearchParams,document:{querySelector:node,querySelectorAll:()=>[]},inspectionData:{hastus:{path:'HASTUS.zip',status:'complete',files:[],validation:{counts:{}},hastus_diagnostics:diagnostics}},inspectionSource:'hastus',inspectionLabels:{hastus:'HASTUS bus'},inspectionComparisons:{},inspectionFindingLimit:100,currentRunId:'test',escapeHtml:escape,sourceCard:(_,record)=>escape(JSON.stringify(record)),diagnosticFilter:'',diagnosticTripLimit:100,inspectionEvidenceRequest:0,inspectionDialog:node('dialog')};
@@ -41,6 +41,7 @@ test('HASTUS diagnostics groups shapes, filters messages and opens complete trip
   let html=node('#inspection-content').innerHTML;
   assert.ok(html.includes('130097'));assert.ok(html.includes('hastus-trips.csv?source=hastus'));
   assert.ok(html.includes('Needs HASTUS review'));assert.ok(html.includes('&lt;script&gt;'));
+  assert.ok(html.includes('Resolved source messages (1)'));assert.ok(html.includes('The referenced route was removed.'));assert.ok(html.includes('&lt;removed&gt;'));
   assert.ok(!html.includes('<script>'));
   sandbox.diagnosticFilter='confirmed_defect';vm.runInContext('renderInspection()',sandbox);
   assert.ok(node('#inspection-content').innerHTML.includes('1 matching log messages'));

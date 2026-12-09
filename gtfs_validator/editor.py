@@ -182,7 +182,7 @@ class EditorWorkspace:
         self.operations=[];self.revision='';self.report=None;self.artifact=None
         self.destination=load_archive(destination,self.root/'base.sqlite',progress=progress)
         self.source=load_archive(source,self.root/'source.sqlite',origin='imported',progress=progress) if source else None
-        self.baseline_validation=validate_feed(destination,profile='source-inspection').to_dict()
+        self.baseline_validation=validate_feed(destination,profile='source-inspection',max_findings=None).to_dict()
         base=Store(self.root/'base.sqlite')
         try:self.baseline_dependencies=dependency_findings(base)
         finally:base.close()
@@ -282,7 +282,7 @@ class EditorWorkspace:
                 self.progress('Verifying ZIP contents and permissions',75)
                 archive=verify_archive(candidate,self.destination['path'],work)
                 self.progress('Validating the corrected export',85)
-                validation=validate_feed(candidate,profile='source-inspection').to_dict()
+                validation=validate_feed(candidate,profile='source-inspection',max_findings=None).to_dict()
                 previous=validation_signatures(self.baseline_validation,base);after=validation_signatures(validation,work)
                 new_counts=after-previous;new_findings=[]
                 for signature,count in new_counts.items():
@@ -312,8 +312,8 @@ class EditorWorkspace:
                 self.report={'revision':revision,'ready':not errors,'operations':operations,'errors':errors,'notices':notices,
                              'record_actions':dict(Counter(row[0] for row in work.db.execute("SELECT action FROM _crosswalk WHERE namespace<>'import_selection'"))),
                              'files':file_changes,'content_verification':ledger,'archive_verification':archive,
-                             'dependencies':{'pre_existing':self.baseline_dependencies[:100],'after':references_after[:100],'introduced':introduced_refs[:100]},
-                             'validation':{'before_counts':self.baseline_validation['counts'],'after_counts':validation['counts'],'introduced':new_findings,'findings':validation['findings'][:100]},
+                             'dependencies':{'pre_existing':self.baseline_dependencies,'after':references_after,'introduced':introduced_refs},
+                             'validation':{'profile':'source-inspection','before_counts':self.baseline_validation['counts'],'after_counts':validation['counts'],'introduced':new_findings,'findings':validation['findings'],'suppressed_findings':validation['suppressed_findings']},
                              'limitations':self.destination['limitations']+(self.source['limitations'] if self.source else []),
                              'calendar':{'first_date':first,'last_date':last,'changed_dates':changed_days},
                              'inputs':{'destination':self.destination,'source':self.source},'output_sha256':sha256(candidate)}
@@ -398,28 +398,55 @@ class EditorWorkspace:
             return path
         finally:store.close()
 
-    def generate(self,revision,filename=''):
+    def output_filename(self,revision,filename=''):
+        if not isinstance(filename,str):raise EditConflict('Enter a ZIP filename as text')
+        stem=re.sub(r'[^\w .()-]','_',Path(self.destination['path']).stem)[:120].strip(' .') or 'GTFS'
+        if not re.match(r'\w',stem):stem='GTFS-'+stem
+        name=filename.strip()
+        if name and not name.lower().endswith('.zip'):name+='.zip'
+        name=name or stem+'-edited-'+self.id+'-'+revision[:6]+'.zip'
+        if len(name)>185 or len(name.encode('utf-8'))>255:raise EditConflict('This ZIP filename is too long. Use a shorter name.')
+        if not re.fullmatch(r'[\w][\w .()-]{0,180}\.zip',name,re.IGNORECASE) or Path(name).name!=name:
+            raise EditConflict('Enter a filename without a folder path. Use letters, numbers, spaces, underscores, hyphens, dots or parentheses.')
+        if name.casefold() in {Path(item['path']).name.casefold() for item in (self.destination,self.source) if item}:
+            raise EditConflict('Choose a different name from the original export so the corrected ZIP is clearly identified.')
+        reserved={'CON','PRN','AUX','NUL',*[f'COM{i}' for i in range(1,10)],*[f'LPT{i}' for i in range(1,10)]}
+        if name.split('.')[0].rstrip().upper() in reserved:raise EditConflict('This filename is reserved on Windows. Choose another name.')
+        return name
+
+    def generate(self,revision,filename='',progress=None):
         with self.lock:
+            def update(stage,completed=None,total=None):
+                if progress:progress(stage,completed,total)
+            def fingerprint(path,stage):
+                total=path.stat().st_size;completed=0;result=hashlib.sha256();update(stage,0,total)
+                with path.open('rb') as stream:
+                    for block in iter(lambda:stream.read(1024*1024),b''):
+                        result.update(block);completed+=len(block);update(stage,completed,total)
+                return result.hexdigest()
+            update('Checking the reviewed changes')
             if not self.report or revision!=self.revision or not self.report['ready']:raise EditConflict('Review a successful current preview before generating output')
+            update('Checking that original exports are unchanged')
             self.paths_unchanged();candidate=self.root/'preview.zip'
-            if sha256(candidate)!=self.report['output_sha256']:raise EditConflict('The preview artifact changed; preview again')
-            stem=re.sub(r'[^\w .()-]','_',Path(self.destination['path']).stem)[:120].strip(' .') or 'GTFS'
-            if not re.match(r'\w',stem):stem='GTFS-'+stem
-            name=filename or stem+'-edited-'+self.id+'-'+revision[:6]+'.zip'
-            if not re.fullmatch(r'[\w][\w .()-]{0,180}\.zip',name,re.IGNORECASE) or Path(name).name!=name or name in {Path(item['path']).name for item in (self.destination,self.source) if item}:
-                raise EditConflict('Choose a new ZIP filename without a directory path')
-            reserved={'CON','PRN','AUX','NUL',*[f'COM{i}' for i in range(1,10)],*[f'LPT{i}' for i in range(1,10)]}
-            if name.split('.')[0].upper() in reserved:raise EditConflict('Choose a filename that is valid on Windows')
+            if fingerprint(candidate,'Checking the verified preview')!=self.report['output_sha256']:raise EditConflict('The preview artifact changed; preview again')
+            name=self.output_filename(revision,filename)
             output=output_directory(self.id)/name
-            if self.artifact and self.artifact['path']==str(output) and output.is_file() and sha256(output)==self.report['output_sha256']:
+            if output.exists() or output.is_symlink():
+                if output.is_symlink() or not output.is_file() or fingerprint(output,'Verifying the existing ZIP')!=self.report['output_sha256']:
+                    raise EditConflict('A different file already uses this output name. Choose another ZIP filename; the existing file was not changed.')
+                self.artifact={'path':str(output),'filename':name,'sha256':self.report['output_sha256'],'revision':revision}
+                update('Verified ZIP ready')
                 return self.artifact
             created=False
             try:
                 with output.open('xb') as outgoing,candidate.open('rb') as incoming:
-                    created=True;shutil.copyfileobj(incoming,outgoing)
-                if sha256(output)!=self.report['output_sha256']:raise EditConflict('Generated bytes differ from the verified preview')
+                    created=True;completed=0;total=candidate.stat().st_size;update('Copying the verified ZIP',0,total)
+                    for block in iter(lambda:incoming.read(1024*1024),b''):
+                        outgoing.write(block);completed+=len(block);update('Copying the verified ZIP',completed,total)
+                if fingerprint(output,'Verifying the completed ZIP')!=self.report['output_sha256']:raise EditConflict('Generated bytes differ from the verified preview')
             except BaseException:
                 if created:output.unlink(missing_ok=True)
                 raise
             self.artifact={'path':str(output),'filename':name,'sha256':self.report['output_sha256'],'revision':revision}
+            update('Verified ZIP ready')
             return self.artifact

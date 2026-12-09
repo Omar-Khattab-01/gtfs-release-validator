@@ -92,7 +92,7 @@ def parse_message(raw, line):
     return entry
 
 
-def diagnose(index, times, shapes):
+def diagnose(index, times, shapes, edited_context=None):
     """Reuse existing counts; never rescan large ZIP tables or infer lost trips."""
     trips = index.small_tables.get('trips.txt', [])
     routes = index.small_tables.get('routes.txt', [])
@@ -178,11 +178,38 @@ def diagnose(index, times, shapes):
             for entry in entries:
                 entry['trip_ids']=sorted(stop_trips[stop])
                 entry['route_ids']=sorted({trip_routes[tid] for tid in entry['trip_ids'] if tid in trip_routes})
+    if edited_context:
+        original_routes=edited_context.get('original_routes',[]);original_stops=set(edited_context.get('original_stops',[]))
+        active=[];resolved=[]
+        for entry in log['messages']:
+            before=[];current=[];reason=''
+            if entry.get('public_route'):
+                before=[route for route in original_routes if route.get('route_short_name')==entry['public_route']]
+                current=[route for route in routes if route.get('route_short_name')==entry['public_route']]
+            elif entry.get('internal_route'):
+                matches=lambda route:route.get('route_id','').rpartition('-')[0]==entry['internal_route'] and route.get('route_id','').rpartition('-')[2].isdigit()
+                before=[route for route in original_routes if matches(route)];current=[route for route in routes if matches(route)]
+            if before and not current and entry['kind'] in {'route_colours','route_directions','destination_names','missing_itinerary','stop_location'}:
+                reason='The route records referenced by this historical source message were removed from the edited GTFS.'
+            elif entry['kind']=='route_colours' and current:
+                text=folded(entry['raw']);columns=['route_color','route_text_color']
+                if 'main' in text and 'secondary' not in text:columns=['route_color']
+                elif 'secondary' in text and 'main' not in text:columns=['route_text_color']
+                if all(all(re.fullmatch(r'[0-9a-fA-F]{6}',route.get(column,'')) for column in columns) for route in current):
+                    reason='The edited GTFS contains valid '+', '.join(columns)+' values for every matching route. The original HASTUS source message is retained as history.'
+            if entry.get('stop_id') in original_stops and entry['stop_id'] not in index.stops and entry['kind'] in {'station_code','stop_usage','station_description'}:
+                reason='The stop referenced by this historical source message was removed from the edited GTFS.'
+            if reason:
+                entry['assessment']='resolved_by_edit';entry['resolution']=reason
+                entry['evidence'].append({'original_routes':before,'current_routes':current,'edited_export_assessment':reason});resolved.append(entry)
+            else:active.append(entry)
+        log['messages']=active;log['resolved_messages']=resolved;log['original_message_count']=len(active)+len(resolved)
     return {'log':log, 'missing_shapes':groups,
             'counts':{'messages':len(log['messages']), 'source_errors':sum(e['source_severity']=='Error' for e in log['messages']),
                       'unknown_messages':sum(e['kind']=='unknown' for e in log['messages']),
                       'missing_shapes':len(missing_shapes), 'affected_trips':sum(g['trip_count'] for g in groups),
-                      'source_review':sum(e['assessment']=='source_review' for e in log['messages'])},
+                      'source_review':sum(e['assessment']=='source_review' for e in log['messages']),
+                      'resolved_messages':len(log.get('resolved_messages',[]))},
             'rule_inventory':[{'kind':key,'title':value[0],'action':value[1]} for key,value in RULES.items() if key!='unknown']}
 
 

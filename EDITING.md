@@ -21,7 +21,21 @@ Removing a service ID deletes its trips, calendars and registered dependent reco
 
 Use **Undo last change** to reverse the last action. **Change list** lets you remove, reorder or edit staged operations. **More tools** retains route consolidation, imports, date ranges and advanced conflict resolution.
 
-Choose **Review & download** to inspect file counts, expandable field changes, validation and the downloadable report. Create the verified ZIP, download it, or open it in the existing validator for additional OC Transpo and MobilityData checks. Failed operations remain in the change list; generation stays disabled until conflicts are resolved.
+Choose **Review & download** to inspect file counts, expandable field changes, preview validation and the downloadable change report. **Create verified ZIP** also runs the main validator against the generated file. Failed operations remain in the change list; generation stays disabled until conflicts are resolved.
+
+**Create verified ZIP** immediately shows its current step in the output panel. It checks the original exports and verified preview, copies the ZIP, verifies the completed file, then runs the selected validation engines. Copying and checksum steps show actual bytes processed; other checks use an indeterminate indicator. The controls prevent duplicate generation and edits while the job is running. Completion shows the exact filename, download button and validation result. A failure is shown in the same panel and preserves staged edits and the last verified result.
+
+### Validation of the edited export
+
+The generated file receives a fresh, complete audit through the same validation path as the main interface. Opening an export already validated in the application retains its feed role and profile. The selected Settings apply to generation, including the validation date, OC Transpo checks for a final export, and MobilityData when enabled. Preview validation remains separate from this full audit.
+
+**View full edited export log** opens the completed output audit. **Download full validation log** saves all local findings and OC Transpo evidence, including results beyond the preview's former 100-finding display limit. MobilityData's own report provides complete occurrence counts with sampled record evidence; the log states when samples are fewer than occurrences. Each log identifies the output filename, SHA-256, edit revision, profile settings and engine resources. Audits are run afresh, even for identical output bytes. Changing edits invalidates the current log until the new ZIP has been generated and validated.
+
+Removing a route clears findings that no longer apply to its output records; unrelated, shared and newly introduced findings remain. HASTUS `error_warning.txt` remains byte-identical. Recognized route messages proven resolved by removal or corrected color values move into **Resolved source messages**, with their original text and assessment evidence. Shared-stop and unrecognized messages stay active. This reassesses the edited GTFS, not the underlying HASTUS database. The original export and its audit remain unchanged and can be reopened separately.
+
+An engine failure is shown as **Validation incomplete**, with its error and no clean verdict. A verified ZIP remains downloadable when its content validation finds issues or an engine is unavailable; review the log before use.
+
+The output filename is optional. Custom names can contain spaces, underscores, hyphens, dots and parentheses; `.zip` is added when omitted. Folder paths, reserved Windows names and overly long names show validation feedback beside the filename field. Changing only the filename keeps the reviewed GTFS changes valid. Returning to a previously generated name reuses it only after its bytes match the verified preview; a different existing file is preserved and requires another name.
 
 Workspace data and generated files are temporary for the running application. Download the ZIP and report before closing the application. Closing an editing workspace frees its staged database; a generated ZIP already opened in the validator remains available for the rest of the application session.
 
@@ -72,7 +86,7 @@ Unknown files remain byte-identical in the destination and are listed as relatio
 
 Ambiguous wildcard fare rules, incompatible network representations, conflicting license records, or implicit multi-agency identities can require explicit resolution. A preview identifies the source row or destination records involved. Where appropriate, a reviewed source optional row can be excluded explicitly, for example `{"fare_leg_rules.txt":[2]}`; that choice is recorded in the report. Required trip dependencies cannot be skipped this way.
 
-The editor runs the application's local core validator and registered-reference checks. It distinguishes surviving pre-existing findings from introduced findings using stable staging row identities. Introduced errors, duplicate exceptions, unresolved references, validation evidence limits and inconsistent output block generation. The corrected feed can then be opened in the main validator for the installed canonical validator and agency profile.
+The preview runs the application's local core validator and registered-reference checks. It distinguishes surviving pre-existing findings from introduced findings using stable staging row identities. Introduced errors, duplicate exceptions, unresolved references, validation evidence limits and inconsistent output block generation. The generated file then receives the full selected audit described above.
 
 For every preview, the editor verifies the complete row-change ledger, checks unrelated rows, compares unmodified member bytes, and reads every serialized changed field back against the staging database. The generated ZIP must have the same SHA-256 as the preview. Original input hashes are checked again before output.
 

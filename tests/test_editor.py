@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import zipfile
 
-from gtfs_validator.editor import EditorWorkspace
+from gtfs_validator.editor import EditorWorkspace,output_directory
 from gtfs_validator.editor_store import Store,EditConflict,fields
 from gtfs_validator.editor_ops import services
 from test_validator import FILES,write_feed
@@ -377,6 +377,58 @@ class EditorTests(unittest.TestCase):
         days=editor.calendar(['2026-10-13','2026-10-14','2026-10-18'])['after']
         self.assertEqual([['SPECIAL'],['WKD'],['SPECIAL']],[row['active_service_ids'] for row in days])
         self.assertEqual([2,1,2],[row['trip_count'] for row in days]);self.assertEqual(original_trips,self.rows(editor,'trips.txt'))
+
+    def test_generation_reports_real_hash_and_copy_bytes_and_preserves_archive_checks(self):
+        import base64,random
+        payload=base64.b64encode(random.Random(42).randbytes(3*1024*1024)).decode('ascii')
+        write_feed(self.dest,extra={'custom.txt':'unrelated content\n'+payload})
+        original=self.dest.read_bytes();editor=self.workspace();report=editor.preview([calendar()]);events=[]
+        artifact=editor.generate(editor.revision,progress=lambda *values:events.append(values))
+        stages=[stage for stage,_,_ in events]
+        for stage in ('Checking that original exports are unchanged','Checking the verified preview','Copying the verified ZIP','Verifying the completed ZIP','Verified ZIP ready'):self.assertIn(stage,stages)
+        for stage in ('Copying the verified ZIP','Verifying the completed ZIP'):
+            measured=[(done,total) for phase,done,total in events if phase==stage]
+            self.assertGreater(len(measured),2);self.assertEqual(0,measured[0][0])
+            self.assertEqual(Path(artifact['path']).stat().st_size,measured[-1][0]);self.assertEqual(measured[-1][1],measured[-1][0])
+            self.assertEqual(sorted(done for done,_ in measured),[done for done,_ in measured])
+        self.assertEqual(original,self.dest.read_bytes());self.assertEqual('passed',report['archive_verification']['integrity'])
+        with zipfile.ZipFile(artifact['path']) as archive:
+            self.assertIsNone(archive.testzip());self.assertTrue(all(info.create_system==3 and info.external_attr>>16==(stat.S_IFREG|0o644) for info in archive.infolist()))
+
+    def test_default_and_custom_filenames_with_optional_extensions_can_be_reused(self):
+        editor=self.workspace();editor.preview([calendar()]);first=editor.generate(editor.revision)
+        for value,expected in [('Corrected export','Corrected export.zip'),('with_under_scores.zip','with_under_scores.zip'),(' Schedule (Dec 09) 2.ZIP ','Schedule (Dec 09) 2.ZIP'),('long_'+'a'*155,'long_'+'a'*155+'.zip')]:
+            with self.subTest(value=value):
+                artifact=editor.generate(editor.revision,value);self.assertEqual(expected,artifact['filename']);self.assertTrue(Path(artifact['path']).is_file())
+                self.assertEqual(first['sha256'],artifact['sha256'])
+        again=editor.generate(editor.revision);self.assertEqual(first,again)
+        again=editor.generate(editor.revision,'Corrected export.zip');self.assertEqual('Corrected export.zip',again['filename'])
+        self.assertTrue(editor.report['ready']);self.assertEqual([calendar()],editor.operations)
+
+    def test_invalid_or_conflicting_output_names_keep_the_last_verified_result(self):
+        editor=self.workspace();editor.preview([calendar()]);previous=editor.generate(editor.revision,'good.zip')
+        for name in ('../bad.zip','bad/name','bad\\name','CON','NUL.zip','destination','x'*190,'bad\r\nInjected.zip'):
+            with self.subTest(name=name),self.assertRaises(EditConflict):editor.generate(editor.revision,name)
+            self.assertEqual(previous,editor.artifact);self.assertTrue(editor.report['ready'])
+        conflict=output_directory(editor.id)/'taken.zip';conflict.write_bytes(b'Keep this different file')
+        with self.assertRaisesRegex(EditConflict,'already uses'):editor.generate(editor.revision,'taken.zip')
+        self.assertEqual(b'Keep this different file',conflict.read_bytes());self.assertEqual(previous,editor.artifact)
+        self.assertEqual('recovered.zip',editor.generate(editor.revision,'recovered')['filename'])
+
+    def test_copy_failure_removes_only_the_partial_output_and_allows_retry(self):
+        from unittest.mock import patch
+        editor=self.workspace();editor.preview([calendar()]);previous=editor.generate(editor.revision,'good.zip');original_open=Path.open
+        class FullDisk:
+            def __init__(self,stream):self.stream=stream
+            def __enter__(self):return self
+            def __exit__(self,*args):self.stream.close()
+            def write(self,data):self.stream.write(data[:20]);raise OSError('Disk is full')
+        def open_file(path,*args,**kwargs):
+            stream=original_open(path,*args,**kwargs)
+            return FullDisk(stream) if path.name=='disk-full.zip' and args and args[0]=='xb' else stream
+        with patch.object(Path,'open',open_file),self.assertRaisesRegex(OSError,'Disk is full'):editor.generate(editor.revision,'disk-full.zip')
+        self.assertFalse((output_directory(editor.id)/'disk-full.zip').exists());self.assertEqual(previous,editor.artifact)
+        self.assertEqual('disk-full.zip',editor.generate(editor.revision,'disk-full.zip')['filename'])
 
 
 if __name__=='__main__':unittest.main()

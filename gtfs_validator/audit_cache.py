@@ -30,6 +30,7 @@ def identity(job, *, verify_sources=False) -> dict:
     value = {'schema':1, 'today':date.today().isoformat(), 'platform':platform.system(),
              'validation_date':job.validation_date,'release_policy':job.release_policy,
              'run_agency':job.run_agency,'run_mobility':job.run_mobility,
+             'full_validation':getattr(job,'full_validation',False),
              'feeds':[source_fingerprint(path, verify=verify_sources) if path else None for path in (job.clevercad_path,job.hastus_path,job.final_path,job.rail_path)],
              'code':[fingerprint(path) for path in sorted(PACKAGE.glob('*.py'))]}
     if job.final_path and job.run_agency:

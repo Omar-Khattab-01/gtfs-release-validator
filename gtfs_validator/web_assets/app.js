@@ -243,6 +243,9 @@ async function poll(id) {
 
 function renderReport(report, id) {
   currentRunId = id;
+  const editedContext=report.stats?.edited_export;const editedLabel=document.querySelector('#edited-feed-context');
+  editedLabel.classList.toggle('hidden',!editedContext);
+  editedLabel.textContent=editedContext?`Edited export: ${editedContext.filename} · revision ${editedContext.revision} · SHA-256 ${editedContext.output_sha256}`:'';
   activeRule = '';
   activeRoute = '';
   activeVariation = '';

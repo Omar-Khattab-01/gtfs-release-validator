@@ -65,7 +65,15 @@
         <section class="editor-section hidden panel" data-editor-section="exceptions"><label>Find an exception<input type="search" id="editor-exception-search" placeholder="Date, service ID, route ID or name"></label><div id="editor-exceptions"></div><div class="pager"><button type="button" class="button secondary" id="editor-exceptions-prev">Previous</button><span id="editor-exceptions-page"></span><button type="button" class="button secondary" id="editor-exceptions-next">Next</button></div></section>
         <section class="editor-section hidden panel" data-editor-section="review"><div id="editor-review"><p>Stage operations and preview their changes.</p></div><div class="editor-change-toolbar"><label>File<select id="editor-change-file"><option value="">All changed files</option></select></label></div><div id="editor-changes"></div><div class="pager"><button type="button" class="button secondary" id="editor-changes-prev">Previous</button><span id="editor-changes-page"></span><button type="button" class="button secondary" id="editor-changes-next">Next</button></div></section>
         <details class="panel editor-change-list"><summary id="editor-operations-summary">Change list (0)</summary><p class="field-help">Changes apply in this order. Remove or reorder them here.</p><div id="editor-operations"></div></details>
-        <div class="panel editor-output"><div><h3>Create the corrected export</h3><p id="editor-output-status">Review a successful preview first. Download the ZIP and report before closing the application.</p></div><label>New ZIP filename<input type="text" id="editor-output-name" placeholder="Automatically named if blank"></label><button type="button" id="editor-generate" disabled>Create verified ZIP</button><div id="editor-downloads" class="actions"></div></div>
+        <section class="panel editor-output" id="editor-output-panel" aria-labelledby="editor-output-title" aria-busy="false">
+          <div><h3 id="editor-output-title">Create the corrected export</h3><p id="editor-output-status" role="status" aria-live="polite">Review a successful preview first. Download the ZIP and report before closing the application.</p></div>
+          <label>New ZIP filename<input type="text" id="editor-output-name" placeholder="Automatically named if blank" aria-describedby="editor-output-name-hint editor-output-name-error"><small id="editor-output-name-hint">Leave blank for an automatic name. The .zip extension is added if needed.</small><small id="editor-output-name-error" role="alert"></small></label>
+          <button type="button" id="editor-generate" disabled>Create verified ZIP</button>
+          <div id="editor-generation-progress" class="editor-generation-progress hidden"><div><span class="editor-output-spinner" aria-hidden="true"></span><strong id="editor-generation-stage" role="status" aria-live="polite">Preparing ZIP creation</strong><span id="editor-generation-counter"></span></div><progress id="editor-generation-meter" max="100" aria-label="Current ZIP generation step"></progress><p>Progress is for the current step. Keep this window open until the ZIP is verified.</p></div>
+          <div id="editor-generation-result" class="editor-generation-result hidden" role="status" aria-live="polite"></div>
+          <div id="editor-output-validation" class="editor-output-validation hidden" aria-live="polite"></div>
+          <div id="editor-downloads" class="actions"></div>
+        </section>
       </div>
     </section>
     <div id="inspect-workflow">
@@ -166,7 +174,7 @@
         <div class="missing-toolbar"><label>Find route or variation<input type="search" id="missing-cad-search" placeholder="Route, destination, shape or variation"></label><a class="button secondary" data-export-missing="cad" data-format="xlsx" download>Export Excel</a><a class="button secondary" data-export-missing="cad" data-format="html" target="_blank" rel="noopener">PDF / print report</a></div>
         <p id="missing-cad-summary" aria-live="polite"></p><div id="missing-cad-list"></div>
       </section>
-      <section class="panel hidden" id="final-view"><h3>Validation</h3><div id="index-summary"></div><div class="validation-source-control"><label>Export<select id="validation-source" aria-label="Export to validate"></select></label></div><div id="final-content"></div></section>
+      <section class="panel hidden" id="final-view"><h3>Validation</h3><p id="edited-feed-context" class="field-help hidden"></p><div id="index-summary"></div><div class="validation-source-control"><label>Export<select id="validation-source" aria-label="Export to validate"></select></label></div><div id="final-content"></div></section>
       <section class="panel hidden" id="rail-view"><h3>HASTUS rail → final GTFS</h3><p id="rail-summary"></p><div id="rail-routes" class="route-grid"></div><div id="rail-content"></div></section>
       <section class="panel hidden" id="viewer-view">
         <h3>Feed viewer</h3>
@@ -283,7 +291,7 @@
         </fieldset>
 </div></dialog>
   <dialog id="evidence-dialog" aria-labelledby="evidence-title"><div class="drawer-header"><button type="button" class="button secondary" id="evidence-back" hidden>Back</button><h2 id="evidence-title">Evidence</h2><button type="button" class="close-button" id="evidence-close" aria-label="Close evidence and return">×</button></div><div id="evidence-body"></div></dialog>
-  <footer><span>GTFS Validator</span><span>Version 0.20.1</span></footer>
+  <footer><span>GTFS Validator</span><span>Version 0.20.3</span></footer>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/missing-reports.js" defer></script>
   <script src="/assets/inspection.js" defer></script>
@@ -294,6 +302,8 @@
   <script src="/assets/evidence.js" defer></script>
   <script src="/assets/editor.js" defer></script>
   <script src="/assets/editor-ui.js" defer></script>
+  <script src="/assets/editor-output.js" defer></script>
+  <script src="/assets/editor-validation.js" defer></script>
   <dialog id="editor-detail-dialog" aria-labelledby="editor-detail-title"><div class="drawer-header"><h2 id="editor-detail-title">Edit details</h2><button type="button" class="close-button" id="editor-detail-close" aria-label="Close edit details">×</button></div><div id="editor-detail-body"></div></dialog>
 </body>
 </html>

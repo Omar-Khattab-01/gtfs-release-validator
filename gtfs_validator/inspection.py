@@ -16,9 +16,9 @@ SOURCES = {'cad':'CleverCAD','hastus':'HASTUS','rail':'HASTUS rail','final':'Fin
 RAIL_TYPES = {'0','1','2','12'}
 
 
-def inspect_feed(path, source, technical=None, rail_names=()):
+def inspect_feed(path, source, technical=None, rail_names=(), full_validation=False, edited_context=None):
     label=SOURCES[source]
-    result=technical or validate_feed(path,profile='oc-transpo' if source=='final' else 'source-inspection')
+    result=technical or validate_feed(path,profile='oc-transpo' if source=='final' else 'source-inspection',max_findings=None if full_validation else 10_000)
     try:index=get_index(path)
     except (OSError,ValueError,KeyError,UnicodeError,csv.Error,zipfile.BadZipFile,RuntimeError,sqlite3.Error) as exc:
         return {'source':source,'label':label,'path':path,'status':'unavailable','message':str(exc),
@@ -84,7 +84,7 @@ def inspect_feed(path, source, technical=None, rail_names=()):
                 'inactive_service':('INS014','warning','Trips have no active service dates','No operating dates were established within the declared feed coverage.','Agency review')
             }[kind]
             add(rule,severity,title,f'{len(affected)} trips on this route. {message}','trips.txt',affected[0][0],affected[0][1].get('trip_id'),rid,[item[1].get('trip_id') for item in affected],category)
-    diagnostics = diagnose(index,times,shapes) if source in {'hastus','rail'} else None
+    diagnostics = diagnose(index,times,shapes,edited_context) if source in {'hastus','rail'} else None
     if diagnostics:
         for number,entry in enumerate(diagnostics['log']['messages']):
             # Existing REL009 findings own the GTFS defect severity. Source
@@ -133,7 +133,7 @@ def inspect_feed(path, source, technical=None, rail_names=()):
             'rail_routes':sum(row.get('route_type') in RAIL_TYPES for row in routes),'bus_routes':sum(row.get('route_type') in {'3','11'} for row in routes)}}
 
 
-def add_inspections(report, paths, final_technical=None, progress=None):
+def add_inspections(report, paths, final_technical=None, progress=None, full_validation=False, edited_context=None):
     inspections={}
     rail_names=set()
     if paths.get('rail'):
@@ -146,11 +146,11 @@ def add_inspections(report, paths, final_technical=None, progress=None):
         technical=None
         if source=='final' and final_technical:
             # Keep final technical validation separate from source/comparison findings.
-            technical=ValidationReport(path)
+            technical=ValidationReport(path,max_findings=None if full_validation else 10_000)
             technical.files=final_technical.get('files',{});technical.sha256=final_technical.get('sha256')
             technical.archive_size=final_technical.get('archive_size')
             for item in final_technical.get('findings',[]):technical.add(**item)
-        try:data=inspect_feed(path,source,technical,rail_names)
+        try:data=inspect_feed(path,source,technical,rail_names,full_validation=full_validation,edited_context=edited_context)
         except (OSError,ValueError,KeyError,UnicodeError,csv.Error,zipfile.BadZipFile,RuntimeError,sqlite3.Error) as exc:
             data={'source':source,'label':label,'path':path,'status':'failed','message':str(exc),'files':[],'routes':[],'inventory':{},'validation':{'counts':{},'findings':[],'files':{}}}
         inspections[source]=data

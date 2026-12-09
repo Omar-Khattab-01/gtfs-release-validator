@@ -37,13 +37,14 @@ def offline_mobility_report(result: dict) -> bytes:
 
 
 class EvidenceList(list):
-    def __init__(self):
+    def __init__(self,limit=250):
         super().__init__()
         self.total = 0
+        self.limit = limit
 
     def append(self, value):
         self.total += 1
-        if len(self) < 250:
+        if self.limit is None or len(self) < self.limit:
             super().append(value)
 
 
@@ -69,7 +70,7 @@ def calendar_service_coverage(index, validation_date):
                       f"{remaining} service days remain on or after validation date {validation_date.isoformat()}.")
 
 
-def agency_checks(path: str, validation_date: str, release_policy: bool = True, reference: str = "") -> dict:
+def agency_checks(path: str, validation_date: str, release_policy: bool = True, reference: str = "", *, evidence_limit: int | None = 250) -> dict:
     try:
         import pandas as pd
         import tzdata  # Supply IANA zones on Windows; fail explicitly if missing.
@@ -89,7 +90,7 @@ def agency_checks(path: str, validation_date: str, release_policy: bool = True, 
     module.date = RunDate
     reference_path = Path(reference) if reference else PACKAGE / "routes_sort_order_list.csv"
     module.load_routes_sort_order_reference = lambda folder, result: pd.read_csv(reference_path, dtype=str, encoding="utf-8-sig", keep_default_na=False)
-    module.new_result = lambda name: {"file": name, "status": "PASS", **{key: EvidenceList() for key in ("errors", "warnings", "info")}}
+    module.new_result = lambda name: {"file": name, "status": "PASS", **{key: EvidenceList(evidence_limit) for key in ("errors", "warnings", "info")}}
     validate_columns = module.validate_columns
     index = get_index(path)
     results = []
@@ -117,7 +118,7 @@ def agency_checks(path: str, validation_date: str, release_policy: bool = True, 
                 for key in ("errors", "warnings", "info"):
                     combined["counts"][key] += result[key].total
                     for message in result[key]:
-                        if len(combined[key]) >= 250:
+                        if evidence_limit is not None and len(combined[key]) >= evidence_limit:
                             break
                         row = re.search(r"\brow (\d+)\b", message, re.IGNORECASE)
                         field = re.search(r"\bcolumn '([^']+)'", message, re.IGNORECASE)
@@ -141,7 +142,7 @@ def agency_checks(path: str, validation_date: str, release_policy: bool = True, 
         results.append(combined)
     counts = {key: sum(item["counts"][key] for item in results) for key in ("errors", "warnings", "info")}
     return {"status": "complete", "validation_date": validation_date, "release_policy": release_policy,
-            "reference": str(reference_path), "files": results, "counts": counts, "sample_limit_per_file": 250}
+            "reference": str(reference_path), "files": results, "counts": counts, "sample_limit_per_file": evidence_limit}
 
 
 def mobility_checks(path: str, validation_date: str, jar: str = "") -> tuple[dict, tempfile.TemporaryDirectory | None]:

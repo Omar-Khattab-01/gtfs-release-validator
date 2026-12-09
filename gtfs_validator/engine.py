@@ -581,9 +581,9 @@ def _check_duplicate_route_numbers(routes, agencies, trips, report):
                    context={'route_short_name':number,'agency_id':agency,'route_type':mode,'route_ids':ids,'duplicate_routes':records})
 
 
-def validate_feed(path: str | Path, profile: str = "oc-transpo") -> ValidationReport:
+def validate_feed(path: str | Path, profile: str = "oc-transpo", *, max_findings: int | None = 10_000) -> ValidationReport:
     source = Path(path).expanduser().resolve()
-    report = ValidationReport(source_path=str(source), profile=profile)
+    report = ValidationReport(source_path=str(source), profile=profile, max_findings=max_findings)
     if not source.exists() or not source.is_file():
         report.add(
             "RUN001",

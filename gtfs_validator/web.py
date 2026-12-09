@@ -61,6 +61,8 @@ class Job:
     elapsed_seconds: float = 0
     save_indexes: bool = False
     force_revalidate: bool = False
+    full_validation: bool = False
+    edited_context: dict | None = None
     audit_cache_status: str = "Session only"
     run_agency: bool = False
     run_mobility: bool = False
@@ -168,7 +170,7 @@ def _run_job(job: Job) -> None:
         if job.clevercad_path and job.hastus_path:
             report = validate_merge(job.clevercad_path, job.hastus_path, job.final_path, rail_path=job.rail_path or None, progress=comparison_progress)
         else:
-            report = validate_feed(job.final_path) if job.final_path else ValidationReport(source_path=job.hastus_path or job.clevercad_path or job.rail_path,profile='source-preflight')
+            report = (validate_feed(job.final_path,max_findings=None) if job.full_validation else validate_feed(job.final_path)) if job.final_path else ValidationReport(source_path=job.hastus_path or job.clevercad_path or job.rail_path,profile='source-preflight',max_findings=None if job.full_validation else 10_000)
             if job.final_path:
                 report.stats['final_technical_findings']=[item.to_dict() for item in report.findings]
             if job.rail_path:
@@ -193,7 +195,9 @@ def _run_job(job: Job) -> None:
                 job.progress_percent = min(84, 65 + inspection_steps*3)
         final_snapshot={'files':dict(report.files),'sha256':report.sha256,'archive_size':report.archive_size,
                         'findings':report.stats.get('final_technical_findings',[])} if job.final_path else None
-        add_inspections(report,{'cad':job.clevercad_path,'hastus':job.hastus_path,'rail':job.rail_path,'final':job.final_path},final_snapshot,inspection_progress)
+        inspection_args=(report,{'cad':job.clevercad_path,'hastus':job.hastus_path,'rail':job.rail_path,'final':job.final_path},final_snapshot,inspection_progress)
+        if job.full_validation:add_inspections(*inspection_args,full_validation=True,edited_context=job.edited_context)
+        else:add_inspections(*inspection_args)
         if job.final_path and not (job.clevercad_path and job.hastus_path):
             for source,path in (('cad',job.clevercad_path),('hastus',job.hastus_path)):
                 if not path:continue
@@ -245,7 +249,8 @@ def _run_job(job: Job) -> None:
             with job.lock:
                 job.progress, job.progress_percent = 'OC Transpo validation', 95
             try:
-                result = agency_checks(job.final_path, job.validation_date, job.release_policy, job.sort_reference)
+                result = (agency_checks(job.final_path, job.validation_date, job.release_policy, job.sort_reference,evidence_limit=None) if job.full_validation
+                          else agency_checks(job.final_path, job.validation_date, job.release_policy, job.sort_reference))
                 job.validations['final']['agency'] = result
                 errors, warnings = result.get('counts', {}).get('errors',0), result.get('counts', {}).get('warnings',0)
                 if result.get('status') != 'complete' or errors or warnings:
