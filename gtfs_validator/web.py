@@ -17,7 +17,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, quote as quote_url
 
 from . import __version__
 from .details import build_detail
@@ -39,6 +39,7 @@ from .schedule import calendar_day, calendar_month, calendar_trips, service_boun
 from .headways import route_headways
 from .file_picker import pick_file
 from .packaging import packaging_report
+from . import editor_web
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -317,6 +318,7 @@ class ValidatorHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+        if editor_web.get(self,path,parse_qs(parsed_url.query)):return
         if path == "/api/cache":
             return self._json(HTTPStatus.OK, cache_info())
         if path == "/":
@@ -610,7 +612,8 @@ class ValidatorHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         request_path = urlparse(self.path).path
-        if request_path not in {"/api/runs", "/api/cache/clear", '/api/cache/offload', '/api/pick-file'}:
+        editing=request_path=='/api/editors' or request_path.startswith('/api/editors/')
+        if not editing and request_path not in {"/api/runs", "/api/cache/clear", '/api/cache/offload', '/api/pick-file'}:
             return self._json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
         if self.headers.get("X-GTFS-Validator") != "1":
             return self._json(HTTPStatus.FORBIDDEN, {"error": "Missing local request header"})
@@ -618,7 +621,7 @@ class ValidatorHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
-        if length <= 0 or length > MAX_REQUEST_BYTES:
+        if length <= 0 or length > (2*1024*1024 if editing else MAX_REQUEST_BYTES):
             return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Invalid request size"})
         try:
             payload = json.loads(self.rfile.read(length))
@@ -626,6 +629,9 @@ class ValidatorHandler(BaseHTTPRequestHandler):
             return self._json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
         if not isinstance(payload, dict):
             return self._json(HTTPStatus.BAD_REQUEST, {"error": "Expected a JSON object"})
+        if editing:
+            try:return editor_web.post(self,request_path,payload)
+            except (ValueError,KeyError,TypeError,OSError) as exc:return self._json(422,{'error':str(exc),'details':getattr(exc,'details',{})})
         if request_path == '/api/pick-file':
             try:
                 return self._json(HTTPStatus.OK, pick_file(str(payload.get('kind') or 'zip')))
@@ -704,7 +710,8 @@ class ValidatorHandler(BaseHTTPRequestHandler):
         with path.open('rb') as stream:
             self.send_response(HTTPStatus.OK)
             self._security_headers(mimetypes.guess_type(path.name)[0] or 'application/octet-stream')
-            self.send_header('Content-Disposition', f'attachment; filename="{path.name}"')
+            safe_name=''.join(char if 32<=ord(char)<127 and char not in '\\";' else '_' for char in path.name)
+            self.send_header('Content-Disposition', f'attachment; filename="{safe_name}"; filename*=UTF-8\'\'{quote_url(path.name)}')
             self.send_header('Content-Length', str(path.stat().st_size))
             self.end_headers()
             while block := stream.read(1024 * 1024):

@@ -1,0 +1,425 @@
+"""Local editing workspace, immutable previews and verified output artifacts."""
+from collections import Counter,defaultdict
+from datetime import date,timedelta
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import uuid
+import zipfile
+
+from .editor_schema import ENTITIES,KEYS,KNOWN,references
+from .editor_store import Store,EditConflict,fields,quote,encode,sha256,load_archive,write_archive
+from .editor_ops import day,date_selection,services,catalog,effective,calendar_edit,consolidate,remove_routes,remove_services,feed_dates
+from .editor_import import Importer
+from .engine import validate_feed
+
+_PUBLISHED=None
+_PUBLISH_LOCK=threading.Lock()
+
+
+def output_directory(workspace_id):
+    global _PUBLISHED
+    with _PUBLISH_LOCK:
+        if _PUBLISHED is None:_PUBLISHED=tempfile.TemporaryDirectory(prefix='gtfs-edited-exports-')
+        path=Path(_PUBLISHED.name)/workspace_id;path.mkdir(exist_ok=True)
+        return path
+
+def dependency_findings(store):
+    ids={ns:store.ids(ns) for ns in ENTITIES};issues=[]
+    for name in store.meta:
+        for row in store.rows(name):
+            for col,ns,value in references(name,fields(row)):
+                if value not in ids[ns]:issues.append({'kind':'missing_reference','file':name,'row_id':row['_editor_n'],'field':col,'namespace':ns,'value':value})
+        keys=[key for key in KEYS.get(name,()) if key in store.columns(name)]
+        if keys:
+            columns=','.join(map(quote,keys))
+            for row in store.db.execute(f'SELECT {columns},COUNT(*) AS total FROM {store.table(name)} GROUP BY {columns} HAVING COUNT(*)>1'):
+                if len(keys)==1 and not row[keys[0]]:continue
+                records=list(store.rows(name,' AND '.join(quote(key)+'=?' for key in keys),[row[key] for key in keys]))
+                issues.append({'kind':'duplicate_key','file':name,'key':{key:row[key] for key in keys},'count':row['total'],
+                               'records':[{'row_id':entry['_editor_n'],'record':fields(entry)} for entry in records[:10]]})
+    if store.count('translations.txt') and not store.count('feed_info.txt'):
+        issues.append({'kind':'conditional_file','file':'feed_info.txt','required_by':'translations.txt'})
+    if store.exists('networks.txt') or store.exists('route_networks.txt'):
+        inline=store.distinct('routes.txt','network_id')
+        if inline:issues.append({'kind':'mixed_network_formats','file':'routes.txt','field':'network_id','count':len(inline),
+                                 'message':'Inline route network IDs and networks.txt/route_networks.txt must not be combined. Choose one representation explicitly.'})
+    return issues
+
+
+def issue_key(item):
+    return json.dumps({key:value for key,value in item.items() if key not in {'records','count'}},sort_keys=True)
+
+
+def validation_signatures(report,store):
+    # CSV line numbers move after deletions. Stable staging row IDs distinguish
+    # surviving pre-existing defects from defects in added/modified records.
+    positions=defaultdict(set)
+    for item in report['findings']:
+        if item.get('file') in store.meta and isinstance(item.get('row'),int):positions[item['file']].add(item['row'])
+    stable={}
+    for name,needed in positions.items():
+        for number,row in enumerate(store.rows(name),2):
+            if number in needed:stable[(name,number)]=row['_editor_n']
+    return Counter((item['rule_id'],item['severity'],item.get('file'),stable.get((item.get('file'),item.get('row')),item.get('key')),
+                    item.get('observed'),item.get('expected')) for item in report['findings'])
+
+
+def verify_rows(base,work):
+    work.db.execute('CREATE INDEX IF NOT EXISTS changes_records ON _changes(file,row_id,seq)')
+    verified=0
+    for name in set(base.meta)|set(work.meta):
+        changes=work.db.execute('SELECT * FROM _changes WHERE file=? ORDER BY row_id,seq',(name,))
+        current=None;first=None;last=None
+        def check(number,before,after):
+            nonlocal verified
+            before_row=next(base.rows(name,'_editor_n=?',(number,)),None)
+            after_row=next(work.rows(name,'_editor_n=?',(number,)),None)
+            clean=lambda record:{key:value for key,value in (record or {}).items() if value!=''} if record is not None else None
+            if clean(before)!=clean(fields(before_row) if before_row is not None else None) or clean(after)!=clean(fields(after_row) if after_row is not None else None):
+                raise EditConflict('Staged row ledger does not match the resulting data',file=name,row_id=number)
+            verified+=1
+        for change in changes:
+            before=json.loads(change['before']) if change['before'] else None;after=json.loads(change['after']) if change['after'] else None
+            if current!=change['row_id']:
+                if current is not None:check(current,first,last)
+                current=change['row_id'];first=before
+            else:
+                normalize=lambda item:{key:value for key,value in (item or {}).items() if value!=''} if item is not None else None
+                if normalize(last)!=normalize(before):raise EditConflict('Operation change ledger is discontinuous',file=name,row_id=current)
+            last=after
+        if current is not None:check(current,first,last)
+        # Verify every unlogged row using ordered cursors and one sparse cursor
+        # over changed IDs. Memory use is independent of stop_times row count.
+        marked=iter(work.db.execute('SELECT DISTINCT row_id FROM _changes WHERE file=? ORDER BY row_id',(name,)))
+        mark=next(marked,None)
+        left=iter(base.rows(name));right=iter(work.rows(name));a=next(left,None);b=next(right,None)
+        while a is not None or b is not None:
+            number=min(row['_editor_n'] for row in (a,b) if row is not None)
+            while mark and mark[0]<number:mark=next(marked,None)
+            if not mark or mark[0]!=number:
+                if a is None or b is None or a['_editor_n']!=b['_editor_n'] or fields(a)!=fields(b):
+                    # Additional imported columns are blank for existing records.
+                    x=fields(a) if a and a['_editor_n']==number else None;y=fields(b) if b and b['_editor_n']==number else None
+                    normalize=lambda item:{key:value for key,value in (item or {}).items() if value!=''} if item is not None else None
+                    if normalize(x)!=normalize(y):raise EditConflict('Unrelated row changed outside the operation ledger',file=name,row_id=number)
+            if a is not None and a['_editor_n']==number:a=next(left,None)
+            if b is not None and b['_editor_n']==number:b=next(right,None)
+    return {'changed_rows_verified':verified,'unlogged_rows':'unchanged','method':'original rows and complete per-field operation ledger'}
+
+
+def verify_archive(path,original,store):
+    changed={row[0] for row in store.db.execute('SELECT DISTINCT file FROM _changes')}
+    comparisons=[]
+    with zipfile.ZipFile(original) as source,zipfile.ZipFile(path) as output:
+        if output.testzip():raise EditConflict('Output ZIP integrity check failed')
+        omitted={name for name,item in store.meta.items() if item.get('omit')}
+        expected=(set(source.namelist())|set(store.meta))-omitted
+        if set(output.namelist())!=expected:raise EditConflict('Unexpected output member names')
+        for info in output.infolist():
+            if info.create_system!=3 or (info.external_attr>>16)!=(stat.S_IFREG|0o644):raise EditConflict('Output member is not a regular Unix file stored as 0644',file=info.filename)
+            name=info.filename
+            if name not in changed and name in source.namelist():
+                with source.open(name) as a,output.open(name) as b:
+                    while True:
+                        left,right=a.read(1024*1024),b.read(1024*1024)
+                        if left!=right:raise EditConflict('Unrelated member content changed',file=name)
+                        if not left:break
+                comparisons.append({'file':name,'content':'byte-identical'})
+            elif name=='locations.geojson':
+                actual=json.loads(output.read(name).decode('utf-8-sig'))['features']
+                expected_rows=[json.loads(row['feature']) for row in store.rows(name)]
+                if actual!=expected_rows:raise EditConflict('GeoJSON output differs from staged records')
+                comparisons.append({'file':name,'content':'all features verified'})
+            else:
+                item=store.meta[name]
+                with output.open(name) as raw:
+                    reader=csv.reader(io.TextIOWrapper(raw,encoding=item['encoding'],newline=''))
+                    if next(reader)!=item['headers']:raise EditConflict('Output header differs from the staging store',file=name)
+                    wanted=iter(store.rows(name));count=0
+                    for values in reader:
+                        row=next(wanted,None)
+                        if row is None or values!=[row[col] for col in item['columns']]:raise EditConflict('Serialized row or field differs from staged data',file=name,row=count+2)
+                        count+=1
+                    if next(wanted,None) is not None:raise EditConflict('Output rows were truncated',file=name)
+                comparisons.append({'file':name,'content':'every row and field verified','rows':count})
+        # Permission-aware extraction: apply the stored regular-file mode and
+        # verify the resulting POSIX permissions. No process-wide umask change.
+        with tempfile.TemporaryDirectory(prefix='gtfs-editor-extract-') as folder:
+            extracted=[]
+            for info in output.infolist():
+                target=Path(folder)/info.filename
+                with output.open(info) as incoming,target.open('xb') as outgoing:shutil.copyfileobj(incoming,outgoing)
+                if os.name!='nt':target.chmod(stat.S_IMODE(info.external_attr>>16))
+                mode=stat.S_IMODE(target.stat().st_mode)
+                if os.name!='nt' and mode!=0o644:raise EditConflict('Extracted file mode is not 0644',file=info.filename)
+                extracted.append({'file':info.filename,'mode':format(mode,'04o') if os.name!='nt' else None})
+        additions=sorted(expected-set(source.namelist()))
+    zipinfo=shutil.which('zipinfo');tool={'status':'not_available'}
+    if zipinfo:
+        result=subprocess.run([zipinfo,'-l',str(path)],capture_output=True,text=True,timeout=60)
+        if result.returncode or any(not line.startswith('-rw-r--r--') for line in result.stdout.splitlines() if re.match(r'^[-dlcbps][rwx-]{9}\s',line)):
+            raise EditConflict('zipinfo permission verification failed')
+        tool={'status':'passed','output':result.stdout}
+    return {'integrity':'passed','member_additions':additions,'member_removals':sorted(omitted),
+            'content_comparisons':comparisons,'stored_permissions':'all regular files 0644','zipinfo':tool,
+            'extraction':{'status':'passed' if os.name!='nt' else 'POSIX permissions cannot be verified on Windows','files':extracted}}
+
+
+class EditorWorkspace:
+    def __init__(self,destination,source='',progress=None):
+        self.id=uuid.uuid4().hex[:12];self.folder=tempfile.TemporaryDirectory(prefix='gtfs-editor-')
+        self.root=Path(self.folder.name);self.lock=threading.RLock();self.progress_callback=progress
+        self.operations=[];self.revision='';self.report=None;self.artifact=None
+        self.destination=load_archive(destination,self.root/'base.sqlite',progress=progress)
+        self.source=load_archive(source,self.root/'source.sqlite',origin='imported',progress=progress) if source else None
+        self.baseline_validation=validate_feed(destination,profile='source-inspection').to_dict()
+        base=Store(self.root/'base.sqlite')
+        try:self.baseline_dependencies=dependency_findings(base)
+        finally:base.close()
+        shutil.copy2(self.root/'base.sqlite',self.root/'work.sqlite')
+
+    def progress(self,message,percent):
+        if self.progress_callback:self.progress_callback(message,percent)
+
+    def paths_unchanged(self):
+        for item in (self.destination,self.source):
+            if item and sha256(item['path'])!=item['sha256']:raise EditConflict('An input archive changed; open a new editing workspace',path=item['path'])
+
+    def preview(self,operations):
+        with self.lock:
+            self.progress('Checking unchanged input archives',2)
+            self.paths_unchanged()
+            if not isinstance(operations,list) or len(operations)>100:raise EditConflict('Stage up to 100 operations')
+            ids=[item.get('id') for item in operations if isinstance(item,dict)]
+            if len(ids)!=len(operations) or not all(isinstance(value,str) and value for value in ids) or len(set(ids))!=len(ids):raise EditConflict('Each staged operation needs a unique ID')
+            self.artifact=None
+            temporary=self.root/'next.sqlite';temporary.unlink(missing_ok=True);shutil.copy2(self.root/'base.sqlite',temporary)
+            work=Store(temporary);base=Store(self.root/'base.sqlite');source=Store(self.root/'source.sqlite') if self.source else None
+            notices=[];errors=[];selected_dates=set();calendar_plans=[]
+            try:
+                for position,operation in enumerate(operations):
+                    self.progress(f'Applying operation {position+1} of {len(operations)}',30+int(25*position/max(1,len(operations))))
+                    work.operation=operation['id'];work.db.execute('SAVEPOINT staged_operation')
+                    snapshot=len(notices)
+                    try:
+                        kind=operation.get('type')
+                        if kind=='remove_routes':remove_routes(work,operation,notices)
+                        elif kind=='remove_services':remove_services(work,operation,notices)
+                        elif kind=='consolidate_routes':consolidate(work,operation,notices)
+                        elif kind=='calendar':
+                            aliases={row['destination_id']:row['source_id'] for row in work.db.execute("SELECT * FROM _crosswalk WHERE namespace='service' AND action='isolated'")}
+                            def logical(sid):
+                                seen=set()
+                                while sid in aliases and sid not in seen:seen.add(sid);sid=aliases[sid]
+                                return sid
+                            active_before,_=services(work)
+                            chosen_sids=set(operation.get('service_ids',[]))
+                            dates=date_selection(operation.get('dates',{}),set().union(*(active_before[sid] for sid in chosen_sids)))
+                            plan={'operation':operation['id'],'service_ids':{logical(sid) for sid in chosen_sids},'route_ids':set(operation.get('route_ids',[])),
+                                  'trip_ids':set(operation.get('trip_ids',[])),'dates':dates,'action':operation.get('action')}
+                            selected_dates.update(calendar_edit(work,operation,notices))
+                            for previous_plan in calendar_plans:
+                                overlap=dates&previous_plan['dates']
+                                shares_scope=not (plan['route_ids'] and previous_plan['route_ids'] and not plan['route_ids']&previous_plan['route_ids'])
+                                shares_trips=not (plan['trip_ids'] and previous_plan['trip_ids'] and not plan['trip_ids']&previous_plan['trip_ids'])
+                                if overlap and shares_scope and shares_trips and plan['service_ids']&previous_plan['service_ids'] and plan['action']!=previous_plan['action']:
+                                    notices.append({'kind':'overlapping_calendar_edits','earlier_operation':previous_plan['operation'],'later_operation':plan['operation'],
+                                                    'dates':sorted(overlap),'resolution':'Operations apply in their displayed order; the later edit determines the resulting exception.'})
+                            calendar_plans.append(plan)
+                        elif kind=='feed_dates':feed_dates(work,operation)
+                        elif kind=='import':
+                            if not source:raise EditConflict('Load a read-only source export before importing')
+                            selected_dates.update(Importer(work,source,{**operation,'source_sha256':self.source['sha256']},notices).run())
+                        elif kind=='resolve_record':
+                            name=operation.get('file');number=operation.get('row_id')
+                            if name not in work.meta:raise EditConflict('Select an existing file for record resolution')
+                            record=next(work.rows(name,'_editor_n=?',(number,)),None)
+                            if not record:raise EditConflict('The selected record no longer exists; refresh the preview')
+                            if operation.get('action')=='delete':work.delete(name,record)
+                            elif operation.get('action')=='update':
+                                updates=operation.get('fields',{})
+                                if not isinstance(updates,dict) or any(not isinstance(value,str) for value in updates.values()):raise EditConflict('Field updates must contain text values')
+                                work.update(name,record,updates)
+                            else:raise EditConflict('Choose update or delete for record resolution')
+                        else:raise EditConflict('Unknown editing operation: '+str(kind))
+                        work.db.execute('RELEASE staged_operation')
+                    except (ValueError,KeyError,TypeError,IndexError) as exc:
+                        work.db.execute('ROLLBACK TO staged_operation');work.db.execute('RELEASE staged_operation')
+                        # ALTER TABLE metadata changes are transactional too.
+                        work.meta={row['name']:json.loads(row['value']) for row in work.db.execute('SELECT * FROM _meta')}
+                        del notices[snapshot:]
+                        errors.append({'operation':operation['id'],'message':str(exc),'details':getattr(exc,'details',{})})
+                work.operation='';work.db.commit()
+                self.progress('Checking references and field changes',60)
+                before_keys={issue_key(item):item.get('count',1) for item in self.baseline_dependencies}
+                references_after=dependency_findings(work)
+                introduced_refs=[item for item in references_after if item.get('count',1)>before_keys.get(issue_key(item),0)]
+                invalid_exceptions=[item for item in references_after if item['kind']=='duplicate_key' and item['file']=='calendar_dates.txt']
+                if invalid_exceptions:errors.append({'message':'Dated exceptions contain duplicate service/date records. Resolve the exact rows before generating output.','details':{'findings':invalid_exceptions}})
+                if introduced_refs:errors.append({'message':'The staged edit introduces unresolved references or duplicate records. Resolve these records before output.','details':{'findings':introduced_refs[:100],'count':len(introduced_refs)}})
+                ledger=verify_rows(base,work)
+                active,_=services(work)
+                for row in work.rows('feed_info.txt'):
+                    low=row.get('feed_start_date');high=row.get('feed_end_date')
+                    outside=sorted(value for value in selected_dates if (low and value<day(low).isoformat()) or (high and value>day(high).isoformat()))
+                    if outside:errors.append({'message':'Selected dates are outside feed_info.txt coverage. Stage an explicit feed-date adjustment.','details':{'dates':outside}})
+                candidate=self.root/'preview.zip';candidate.unlink(missing_ok=True)
+                mandatory={'agency.txt','routes.txt','trips.txt','stop_times.txt','stops.txt','feed_info.txt'}
+                for name in work.meta:
+                    if name not in mandatory and base.count(name)>0 and work.count(name)==0 and work.db.execute('SELECT 1 FROM _changes WHERE file=? AND after IS NULL LIMIT 1',(name,)).fetchone():
+                        item=dict(work.meta[name]);item['omit']=True;work.save_meta(name,item)
+                self.progress('Writing the staged ZIP',68);write_archive(work,self.destination['path'],candidate)
+                self.progress('Verifying ZIP contents and permissions',75)
+                archive=verify_archive(candidate,self.destination['path'],work)
+                self.progress('Validating the corrected export',85)
+                validation=validate_feed(candidate,profile='source-inspection').to_dict()
+                previous=validation_signatures(self.baseline_validation,base);after=validation_signatures(validation,work)
+                new_counts=after-previous;new_findings=[]
+                for signature,count in new_counts.items():
+                    new_findings.append({'rule_id':signature[0],'severity':signature[1],'file':signature[2],'stable_row_id':signature[3],'observed':signature[4],'expected':signature[5],'count':count})
+                serious=[item for item in new_findings if item['severity'] in {'blocker','error'}]
+                if serious:errors.append({'message':'The edit introduces validation errors. Resolve these before generating output.','details':{'findings':serious}})
+                if validation.get('suppressed_findings') or self.baseline_validation.get('suppressed_findings'):
+                    errors.append({'message':'The core validator reached its finding limit; a complete defect comparison is unavailable.'})
+                file_changes=[]
+                for name in sorted(set(base.meta)|set(work.meta)):
+                    counts={'added':0,'removed':0,'updated':0}
+                    for row in work.db.execute('SELECT before,after FROM _changes WHERE file=?',(name,)):
+                        counts['added' if row['before'] is None else 'removed' if row['after'] is None else 'updated']+=1
+                    if any(counts.values()) or base.columns(name)!=work.columns(name):file_changes.append({'file':name,**counts,'before_rows':base.count(name),'after_rows':work.count(name),'before_headers':base.meta.get(name,{}).get('headers',[]),'after_headers':work.meta[name]['headers']})
+                old_dates,_=services(base);all_days=set().union(*(old_dates.values()),*(active.values()),selected_dates)
+                if all_days:
+                    first,last=min(all_days),max(all_days)
+                else:first=last=date.today().isoformat()
+                # Summaries are per day; complete route detail is requested on demand.
+                changed_days=[]
+                for left,right in zip(effective(base,sorted(all_days)),effective(work,sorted(all_days))):
+                    value=left['date']
+                    if left!=right:changed_days.append({'date':value,'before_routes':len(left['routes']),'after_routes':len(right['routes']),'before_trips':left['trip_count'],'after_trips':right['trip_count'],
+                                                       'routes_losing_service':sorted({route['route_id'] for route in left['routes']}-{route['route_id'] for route in right['routes']})})
+                self.paths_unchanged();work.db.commit()
+                revision=hashlib.sha256(encode({'operations':operations,'destination':self.destination['sha256'],'source':self.source['sha256'] if self.source else None}).encode()).hexdigest()[:20]
+                self.report={'revision':revision,'ready':not errors,'operations':operations,'errors':errors,'notices':notices,
+                             'record_actions':dict(Counter(row[0] for row in work.db.execute("SELECT action FROM _crosswalk WHERE namespace<>'import_selection'"))),
+                             'files':file_changes,'content_verification':ledger,'archive_verification':archive,
+                             'dependencies':{'pre_existing':self.baseline_dependencies[:100],'after':references_after[:100],'introduced':introduced_refs[:100]},
+                             'validation':{'before_counts':self.baseline_validation['counts'],'after_counts':validation['counts'],'introduced':new_findings,'findings':validation['findings'][:100]},
+                             'limitations':self.destination['limitations']+(self.source['limitations'] if self.source else []),
+                             'calendar':{'first_date':first,'last_date':last,'changed_dates':changed_days},
+                             'inputs':{'destination':self.destination,'source':self.source},'output_sha256':sha256(candidate)}
+                self.operations=json.loads(json.dumps(operations));self.revision=revision
+            finally:
+                work.close();base.close()
+                if source:source.close()
+            old=self.root/'work.sqlite';old.unlink(missing_ok=True);temporary.replace(old)
+            self.progress('Preview ready',100)
+            return self.report
+
+    def open_store(self,which='destination'):
+        name='source.sqlite' if which=='source' else 'base.sqlite' if which=='before' else 'work.sqlite'
+        if not (self.root/name).is_file():raise EditConflict('This export was not supplied')
+        return Store(self.root/name)
+
+    def changes(self,name='',offset=0):
+        store=self.open_store()
+        try:
+            query=' WHERE file=?' if name else '';args=[name] if name else []
+            rows=[]
+            for row in store.db.execute('SELECT * FROM _changes'+query+' ORDER BY seq LIMIT 50 OFFSET ?',args+[max(0,offset)]):
+                before=json.loads(row['before']) if row['before'] else None;after=json.loads(row['after']) if row['after'] else None
+                rows.append({'operation':row['operation'],'file':row['file'],'row_id':row['row_id'],'before':before,'after':after,
+                             'fields':[key for key in set(before or {})|set(after or {}) if (before or {}).get(key)!=(after or {}).get(key)]})
+            total=store.db.execute('SELECT COUNT(*) FROM _changes'+query,args).fetchone()[0]
+            return {'rows':rows,'total':total,'offset':offset}
+        finally:store.close()
+
+    def calendar(self,dates,route_ids=None,service_ids=None):
+        before=self.open_store('before');after=self.open_store()
+        try:return {'before':effective(before,dates,route_ids,service_ids,details=True),'after':effective(after,dates,route_ids,service_ids,details=True)}
+        finally:before.close();after.close()
+
+    def exceptions(self,offset=0,search=''):
+        store=self.open_store()
+        try:
+            routes={row['route_id']:fields(row) for row in store.rows('routes.txt')};by_service=defaultdict(Counter)
+            for row in store.rows('trips.txt'):by_service[row['service_id']][row['route_id']]+=1
+            pairs=Counter((row['service_id'],row['date']) for row in store.rows('calendar_dates.txt'))
+            entries=[];total=0
+            for row in store.rows('calendar_dates.txt'):
+                related=[{**routes.get(rid,{'route_id':rid}),'trip_count':count} for rid,count in by_service[row['service_id']].items()]
+                item={**fields(row),'row_id':row['_editor_n'],'duplicate_count':pairs[(row['service_id'],row['date'])],'date':day(row['date']).isoformat(),'routes':related,
+                      'trip_count':sum(by_service[row['service_id']].values()),'origin':row['_editor_origin']}
+                if search and search.casefold() not in encode(item).casefold():continue
+                if offset<=total<offset+50:entries.append(item)
+                total+=1
+            return {'rows':entries,'total':total,'offset':offset}
+        finally:store.close()
+
+    def report_file(self):
+        path=self.root/('change-report-'+self.revision+'.json')
+        if path.is_file():return path
+        store=self.open_store();staged=path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
+        try:
+            with staged.open('x',encoding='utf-8') as stream:
+                stream.write('{"summary":');json.dump(self.report,stream,ensure_ascii=False)
+                for key,sql in [('changes','SELECT * FROM _changes ORDER BY seq'),('crosswalk','SELECT * FROM _crosswalk')]:
+                    stream.write(',"'+key+'":[')
+                    for number,row in enumerate(store.db.execute(sql)):
+                        if number:stream.write(',')
+                        record=dict(row)
+                        for field in ('before','after','details'):
+                            if record.get(field):record[field]=json.loads(record[field])
+                        json.dump(record,stream,ensure_ascii=False)
+                    stream.write(']')
+                stream.write('}')
+            staged.replace(path)
+            return path
+        finally:store.close()
+
+    def crosswalk_file(self):
+        path=self.root/('id-crosswalk-'+self.revision+'.csv')
+        if path.is_file():return path
+        store=self.open_store();staged=path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
+        try:
+            with staged.open('x',encoding='utf-8-sig',newline='') as stream:
+                writer=csv.writer(stream);writer.writerow(['operation','namespace','source_id','destination_id','action','details'])
+                for row in store.db.execute("SELECT * FROM _crosswalk WHERE namespace<>'import_selection'"):writer.writerow(list(row.values()))
+            staged.replace(path)
+            return path
+        finally:store.close()
+
+    def generate(self,revision,filename=''):
+        with self.lock:
+            if not self.report or revision!=self.revision or not self.report['ready']:raise EditConflict('Review a successful current preview before generating output')
+            self.paths_unchanged();candidate=self.root/'preview.zip'
+            if sha256(candidate)!=self.report['output_sha256']:raise EditConflict('The preview artifact changed; preview again')
+            stem=re.sub(r'[^\w .()-]','_',Path(self.destination['path']).stem)[:120].strip(' .') or 'GTFS'
+            if not re.match(r'\w',stem):stem='GTFS-'+stem
+            name=filename or stem+'-edited-'+self.id+'-'+revision[:6]+'.zip'
+            if not re.fullmatch(r'[\w][\w .()-]{0,180}\.zip',name,re.IGNORECASE) or Path(name).name!=name or name in {Path(item['path']).name for item in (self.destination,self.source) if item}:
+                raise EditConflict('Choose a new ZIP filename without a directory path')
+            reserved={'CON','PRN','AUX','NUL',*[f'COM{i}' for i in range(1,10)],*[f'LPT{i}' for i in range(1,10)]}
+            if name.split('.')[0].upper() in reserved:raise EditConflict('Choose a filename that is valid on Windows')
+            output=output_directory(self.id)/name
+            if self.artifact and self.artifact['path']==str(output) and output.is_file() and sha256(output)==self.report['output_sha256']:
+                return self.artifact
+            created=False
+            try:
+                with output.open('xb') as outgoing,candidate.open('rb') as incoming:
+                    created=True;shutil.copyfileobj(incoming,outgoing)
+                if sha256(output)!=self.report['output_sha256']:raise EditConflict('Generated bytes differ from the verified preview')
+            except BaseException:
+                if created:output.unlink(missing_ok=True)
+                raise
+            self.artifact={'path':str(output),'filename':name,'sha256':self.report['output_sha256'],'revision':revision}
+            return self.artifact

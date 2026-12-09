@@ -19,6 +19,8 @@ The application brings together individual feed inspection, CleverCAD and HASTUS
 
 ## Main areas
 
+- **Edit GTFS export:** Stage route removals, explicit route consolidation, service-date changes, and selected imports from a second read-only export. Review effective calendars, dated exceptions, field changes and ID mappings before generating a new ZIP. Existing inputs remain unchanged. [Editing guide](EDITING.md).
+
 - **Feeds:** Review each export’s files, routes, findings and source diagnostics. Filter by level and issue type; paged lists and evidence panels keep your place.
 - **Schedule calendar** shows Bus, Line 1, and Lines 2 & 4 by service date. Type a route number or choose a service ID to see only matching dates; combine both filters to check a specific route's service. Added and removed dates are applied before filtering. Month navigation skips months without matches. Open a matching date to inspect trips and exported colors.
 - **Headways & blocks** calculates departure gaps from `stop_times.txt`. Filter by route, date, direction and variation. Rail defaults to each variation’s actual departure station, including short trips. A terminus-only view remains available for Lines 1, 2 and 4, with Trim activated when served. Station platforms are grouped, and gaps remain separate for each station and direction. Trip rows show their actual origin, variation, shape and block.

@@ -7,11 +7,67 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/assets/app.css">
   <link rel="stylesheet" href="/assets/workspace.css">
+  <link rel="stylesheet" href="/assets/editor.css">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-  <header class="masthead"><h1>GTFS <span>Validator</span></h1><button type="button" class="button secondary" id="open-settings">Settings</button></header>
+  <header class="masthead"><h1>GTFS <span>Validator</span></h1><div class="actions"><button type="button" class="button secondary" id="open-editor">Edit GTFS export</button><button type="button" class="button secondary hidden" id="return-validator">Back to validation</button><button type="button" class="button secondary" id="open-settings">Settings</button></div></header>
   <main id="main">
+    <section id="editor-workflow" class="hidden" aria-labelledby="editor-title">
+      <div class="section-heading"><div><h2 id="editor-title">Edit GTFS export</h2><p class="quiet">Open an export, edit its calendar or routes, then review and download.</p></div><button type="button" id="editor-close" class="button secondary" disabled>Close workspace</button></div>
+      <div id="editor-file-panel" class="panel editor-load">
+        <label>Export to edit<span class="file-input"><input id="editor-destination" type="text" autocomplete="off" placeholder="ZIP to edit"><button type="button" class="button secondary" data-editor-browse="editor-destination">Browse…</button></span></label>
+        <details class="editor-source-option"><summary>Import from another export (optional)</summary><label>Source export<span class="file-input"><input id="editor-source" type="text" autocomplete="off" placeholder="Choose a second ZIP"><button type="button" class="button secondary" data-editor-browse="editor-source">Browse…</button></span></label></details>
+        <button type="button" id="editor-load">Open workspace</button>
+      </div>
+      <div id="editor-export-summary" class="panel editor-export-summary hidden"><div id="editor-export-name"></div><button type="button" class="button secondary" id="editor-change-files">Change files</button></div>
+      <p id="editor-status" role="status" aria-live="polite"></p>
+      <div id="editor-progress" class="panel hidden"><p id="editor-progress-text"></p><div class="progress-track"><div id="editor-progress-bar" role="progressbar" aria-label="Editing progress" aria-valuemin="0" aria-valuemax="100"></div></div></div>
+      <div id="editor-body" class="hidden">
+        <nav class="inspection-nav" aria-label="Editing views"><button type="button" data-editor-view="calendar" class="button secondary active">Calendar</button><button type="button" data-editor-view="manage" class="button secondary">Routes &amp; service IDs</button><button type="button" data-editor-view="exceptions" class="button secondary">Dated exceptions</button><button type="button" data-editor-view="stage" class="button secondary">More tools</button><button type="button" data-editor-view="review" class="button secondary">Review &amp; download</button></nav>
+        <div class="editor-workbar"><div><strong id="editor-change-count">No changes yet</strong><p id="editor-dirty" class="field-help">Your input ZIP stays unchanged.</p></div><div class="actions"><button type="button" class="button secondary" id="editor-undo" disabled>Undo last change</button><button type="button" class="button secondary" id="editor-preview">Refresh preview</button><button type="button" id="editor-review-button">Review &amp; download</button></div></div>
+        <section class="editor-section hidden" data-editor-section="stage">
+          <div class="editor-layout"><div class="panel editor-form">
+            <h3>More editing tools</h3><p class="field-help">Use Calendar for day-by-day service edits, or Routes &amp; service IDs to delete items from the whole export.</p><label>Operation<select id="editor-operation"><option value="calendar">Change service dates</option><option value="remove_routes">Remove routes</option><option value="consolidate_routes">Consolidate route IDs</option><option value="import">Import from source export</option><option value="feed_dates">Adjust declared feed dates</option><option value="resolve_record">Resolve a flagged record</option></select></label>
+            <div id="editor-route-controls"><label>Find exact route IDs<input type="search" id="editor-route-search" placeholder="Route ID, number or name"></label><p class="field-help" id="editor-route-help"></p><div id="editor-route-picker" class="editor-route-picker"></div><p id="editor-route-count"></p></div>
+            <div id="editor-consolidation" class="hidden"></div><div id="editor-import-choices" class="hidden"></div>
+            <div id="editor-calendar-controls"><label>Calendar action<select id="editor-calendar-action"><option value="add">Add service on these dates</option><option value="remove">Remove service on these dates</option><option value="delete_exception">Delete dated exceptions; use the underlying calendar</option></select></label><p id="editor-exception-help" class="field-help">Deleting an exception can restore or remove service. Review the actual before/after result.</p><label class="editor-checkbox"><input type="checkbox" id="editor-whole-service"> Apply to the entire selected service, across all its routes</label></div>
+            <div id="editor-schedule-controls"><label>Schedules / service IDs<select id="editor-services" multiple size="5" aria-label="Schedules to use"></select></label><p class="field-help">Choose the schedule explicitly. Hold Ctrl on Windows to select several.</p></div>
+            <div id="editor-date-controls"><label>Date selection<select id="editor-date-mode"><option value="dates">Individual dates</option><option value="range">Inclusive range and weekdays</option><option value="all">All operating dates in the source</option></select></label><div id="editor-single-dates"><label>Dates (YYYY-MM-DD, separated by commas or new lines)<textarea id="editor-date-list" rows="3"></textarea></label><div class="actions"><input type="date" id="editor-add-date" aria-label="Add a date"><button type="button" class="button secondary" id="editor-add-date-button">Add date</button></div></div><div id="editor-range" class="hidden editor-range"><label>From<input type="date" id="editor-start"></label><label>Through<input type="date" id="editor-end"></label><fieldset id="editor-weekdays"><legend>Weekdays</legend></fieldset></div><label>Excluded dates<textarea id="editor-exclusions" rows="2" placeholder="Optional dates to exclude"></textarea></label><button type="button" class="button secondary" id="editor-preview-dates">Preview operating dates</button><div id="editor-source-dates"></div></div>
+            <div id="editor-feed-dates" class="hidden editor-range"><label>Feed start<input type="date" id="editor-feed-start"></label><label>Feed end<input type="date" id="editor-feed-end"></label><details><summary>Publisher fields if feed_info.txt is missing</summary><label>Publisher name<input type="text" id="editor-publisher-name"></label><label>Publisher URL<input type="url" id="editor-publisher-url"></label><label>Feed language<input type="text" id="editor-publisher-language" placeholder="For example, en or fr"></label></details></div>
+            <div id="editor-resolve" class="hidden"><label>File<input id="editor-resolve-file" type="text" placeholder="For example, transfers.txt"></label><label>Staging record ID<input id="editor-resolve-row" type="number" min="1"></label><label>Action<select id="editor-resolve-action"><option value="delete">Delete this record</option><option value="update">Update these fields</option></select></label><label>Field updates (JSON)<textarea id="editor-resolve-fields" rows="3" placeholder='{"from_route_id":"retained-route-id"}'></textarea></label><p class="field-help">Use the exact staging record ID shown in the conflicting-record evidence. A new preview checks every resulting reference.</p></div><details id="editor-advanced"><summary>Trip scope and import ID mappings</summary><label>Exact trip IDs (optional)<textarea id="editor-trip-ids" rows="2"></textarea></label><label>Explicit ID mappings (JSON)<textarea id="editor-id-mappings" rows="4" placeholder='{"stop":{"source-stop":"destination-stop"}}'></textarea></label><p class="field-help">Conflicting existing dependencies require an explicit {"id":"target","reuse_existing":true} choice. Trip and service schedules must be compatible.</p><label>Source optional rows to exclude after review (JSON)<textarea id="editor-optional-exclusions" rows="2" placeholder='{"fare_leg_rules.txt":[2]}'></textarea></label><label class="editor-checkbox"><input type="checkbox" id="editor-allow-duplicates"> Allow a deliberately repeated source selection</label></details>
+            <button type="button" id="editor-stage">Stage operation</button>
+          </div><aside class="panel editor-staged"><h3>Using more tools</h3><p>Combine routes, import schedules, edit date ranges or resolve a validation issue. Every operation remains in the change list below.</p><button type="button" id="editor-import-shortcut" class="button secondary">Import routes from source</button></aside></div>
+        </section>
+        <section class="editor-section hidden" data-editor-section="calendar">
+          <div class="panel editor-calendar-main">
+            <div class="editor-calendar-toolbar"><div class="editor-month-controls"><button type="button" class="button secondary" id="editor-month-prev" aria-label="Previous month">‹</button><label>Month<input type="month" id="editor-month"></label><button type="button" class="button secondary" id="editor-month-next" aria-label="Next month">›</button></div><label>Show route<select id="editor-calendar-route"><option value="">All routes</option></select></label><button type="button" class="button secondary" id="editor-refresh-calendar">Refresh</button></div>
+            <div class="editor-calendar-intro"><p>Click a day to add or remove service IDs. Tick several dates to edit them together.</p><div class="actions"><span id="editor-date-count">No dates selected</span><button type="button" class="button secondary" id="editor-clear-dates">Clear selection</button><button type="button" id="editor-use-dates" disabled>Edit selected dates</button></div></div>
+            <div class="schedule-scroll"><div id="editor-calendar-grid" class="schedule-grid"></div></div>
+          </div>
+          <dialog id="editor-day-panel" class="editor-day-panel hidden" aria-labelledby="editor-day-title">
+            <div class="section-heading"><div><p class="editor-eyebrow">Edit service on dates</p><h3 id="editor-day-title"></h3><p id="editor-day-subtitle" class="quiet"></p></div><button type="button" class="button secondary" id="editor-day-close">Close day</button></div>
+            <label class="editor-day-scope">Apply to<select id="editor-day-scope"><option value="">All routes using each service ID</option></select></label>
+            <div id="editor-day-progress" class="hidden"><p id="editor-day-progress-text">Updating preview…</p><div class="progress-track"><div id="editor-day-progress-bar" role="progressbar" aria-label="Day edit progress" aria-valuemin="0" aria-valuemax="100"></div></div></div><div id="editor-day-before-after" class="editor-day-stats"></div>
+            <div class="editor-day-columns"><div><h4>Service IDs on these dates</h4><label class="editor-active-search">Filter these service IDs<input id="editor-day-active-search" type="search" placeholder="Service ID or route"></label><div id="editor-day-services"></div></div>
+              <div class="editor-day-add"><h4>Add a service ID</h4><label>Find a service ID<input id="editor-day-service-search" type="search" placeholder="Service ID, route number or name"></label><label>Available service IDs<select id="editor-day-add-service"><option value="">Choose a service ID</option></select></label><div id="editor-day-add-info" class="field-help"></div><button type="button" id="editor-day-add-button" disabled>Add to selected dates</button><p class="field-help">Uses this service’s existing trips and times. Choose several IDs in turn to add more schedules.</p></div></div>
+            <details class="editor-day-details"><summary>Original service and dated exceptions</summary><div id="editor-day-original"></div></details>
+            <div class="editor-day-footer"><p id="editor-day-feedback" role="status" aria-live="polite"></p><button type="button" class="button secondary" id="editor-day-review">Review all changes</button></div>
+          </dialog>
+        </section>
+        <section class="editor-section hidden panel" data-editor-section="manage">
+          <div class="section-heading"><div><h3>Remove from the whole export</h3><p class="quiet">For changes on specific dates, use Calendar.</p></div></div>
+          <div class="editor-manage-toolbar"><div class="editor-segments" role="group" aria-label="Items to remove"><button type="button" id="editor-manage-routes" class="active" aria-pressed="true">Routes</button><button type="button" id="editor-manage-services" aria-pressed="false">Service IDs</button></div><label>Find routes or service IDs<input type="search" id="editor-manage-search" placeholder="Route number, name or exact ID"></label></div>
+          <p id="editor-manage-help" class="field-help"></p><div id="editor-manage-list" class="editor-manage-list"></div>
+          <div class="editor-manage-selection"><p id="editor-manage-count">Nothing selected</p><button type="button" id="editor-manage-remove" class="editor-danger" disabled>Review removal</button></div>
+          <div id="editor-removal-preview" class="hidden editor-removal-preview"></div>
+        </section>
+        <section class="editor-section hidden panel" data-editor-section="exceptions"><label>Find an exception<input type="search" id="editor-exception-search" placeholder="Date, service ID, route ID or name"></label><div id="editor-exceptions"></div><div class="pager"><button type="button" class="button secondary" id="editor-exceptions-prev">Previous</button><span id="editor-exceptions-page"></span><button type="button" class="button secondary" id="editor-exceptions-next">Next</button></div></section>
+        <section class="editor-section hidden panel" data-editor-section="review"><div id="editor-review"><p>Stage operations and preview their changes.</p></div><div class="editor-change-toolbar"><label>File<select id="editor-change-file"><option value="">All changed files</option></select></label></div><div id="editor-changes"></div><div class="pager"><button type="button" class="button secondary" id="editor-changes-prev">Previous</button><span id="editor-changes-page"></span><button type="button" class="button secondary" id="editor-changes-next">Next</button></div></section>
+        <details class="panel editor-change-list"><summary id="editor-operations-summary">Change list (0)</summary><p class="field-help">Changes apply in this order. Remove or reorder them here.</p><div id="editor-operations"></div></details>
+        <div class="panel editor-output"><div><h3>Create the corrected export</h3><p id="editor-output-status">Review a successful preview first. Download the ZIP and report before closing the application.</p></div><label>New ZIP filename<input type="text" id="editor-output-name" placeholder="Automatically named if blank"></label><button type="button" id="editor-generate" disabled>Create verified ZIP</button><div id="editor-downloads" class="actions"></div></div>
+      </div>
+    </section>
     <div id="inspect-workflow">
     <section class="panel setup-panel" id="setup-panel">
       <div class="section-heading">
@@ -227,7 +283,7 @@
         </fieldset>
 </div></dialog>
   <dialog id="evidence-dialog" aria-labelledby="evidence-title"><div class="drawer-header"><button type="button" class="button secondary" id="evidence-back" hidden>Back</button><h2 id="evidence-title">Evidence</h2><button type="button" class="close-button" id="evidence-close" aria-label="Close evidence and return">×</button></div><div id="evidence-body"></div></dialog>
-  <footer><span>GTFS Validator</span><span>Version 0.19.1</span></footer>
+  <footer><span>GTFS Validator</span><span>Version 0.20.1</span></footer>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/missing-reports.js" defer></script>
   <script src="/assets/inspection.js" defer></script>
@@ -236,5 +292,8 @@
   <script src="/assets/cache-manager.js" defer></script>
   <script src="/assets/workspace.js" defer></script>
   <script src="/assets/evidence.js" defer></script>
+  <script src="/assets/editor.js" defer></script>
+  <script src="/assets/editor-ui.js" defer></script>
+  <dialog id="editor-detail-dialog" aria-labelledby="editor-detail-title"><div class="drawer-header"><h2 id="editor-detail-title">Edit details</h2><button type="button" class="close-button" id="editor-detail-close" aria-label="Close edit details">×</button></div><div id="editor-detail-body"></div></dialog>
 </body>
 </html>

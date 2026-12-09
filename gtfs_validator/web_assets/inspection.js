@@ -46,7 +46,7 @@ function renderInspection() {
   const view=document.querySelector('#inspection-section').value;
   document.querySelector('#inspection-toolbar').classList.toggle('hidden',view==='overview');
   const validation=data.validation || {counts:{},findings:[]};
-  document.querySelectorAll('.inspection-nav button').forEach(button => button.classList.toggle('active', button.dataset.inspectionSection === view));
+  document.querySelectorAll('#inspection-view .inspection-nav button').forEach(button => button.classList.toggle('active', button.dataset.inspectionSection === view));
   const ruleControl = document.querySelector('#inspection-rule');
   const ruleValue = ruleControl.value;
   const rules = new Map();
