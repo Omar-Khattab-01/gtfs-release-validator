@@ -3,6 +3,7 @@ import hashlib
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import time
@@ -79,7 +80,8 @@ class EditedValidationTests(unittest.TestCase):
                  'Error: Route 8 is missing its main and secondary colour values.\n'
                  'Warning: Station 3034 (10017) is marked with usage station but is missing an english station description.\n'
                  'Warning: Something unfamiliar needs review.\n')
-        with zipfile.ZipFile(self.path,'a') as archive:archive.writestr('error_warning.txt',raw_log)
+        info=zipfile.ZipInfo('error_warning.txt');info.create_system=3;info.external_attr=(stat.S_IFREG|0o644)<<16
+        with zipfile.ZipFile(self.path,'a') as archive:archive.writestr(info,raw_log)
         original_bytes=self.path.read_bytes()
         run=self.request('/api/runs',{'hastus_path':str(self.path),'run_agency':True,'run_mobility':False,'validation_date':'2026-10-01'})['id']
         original=copy.deepcopy(self.wait('/api/runs/'+run))
