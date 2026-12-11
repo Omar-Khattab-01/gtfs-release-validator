@@ -5,7 +5,10 @@ import errno
 import io
 import json
 import mimetypes
+import os
+import socket
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -45,6 +48,25 @@ from . import editor_web
 PACKAGE_ROOT = Path(__file__).resolve().parent
 WEB_ROOT = PACKAGE_ROOT / "web_assets"
 MAX_REQUEST_BYTES = 64 * 1024
+INSTANCE_ID = uuid.uuid4().hex[:12]
+INSTANCE_PORT = None
+
+
+def log_event(message, *, port=None):
+    bound = INSTANCE_PORT if port is None else port
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [PID {os.getpid()} | port {bound if bound is not None else '-'} | v{__version__}] {message}", flush=True)
+
+
+class ValidatorServer(ThreadingHTTPServer):
+    # Recent Python versions also enable SO_REUSEPORT in HTTPServer. Each
+    # validator process must own its listening address on every platform.
+    allow_reuse_port = False
+
+    def server_bind(self):
+        if sys.platform == 'win32':
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 @dataclass
@@ -81,11 +103,14 @@ class Job:
     variation_cache: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     viewer_cache: dict[tuple, dict[str, Any]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    server_port: int | None = None
 
     def public(self, include_report=True) -> dict[str, Any]:
         with self.lock:
             payload: dict[str, Any] = {
                 "id": self.id,
+                "instance_id": INSTANCE_ID,
+                "pid": os.getpid(),
                 "clevercad_path": self.clevercad_path,
                 "hastus_path": self.hastus_path,
                 "final_path": self.final_path,
@@ -115,6 +140,7 @@ def _run_job(job: Job) -> None:
         job.started_at = time.monotonic()
         job.progress_percent = 2
         job.progress = "Preparing validation"
+    log_event(f"Run {job.id} started", port=job.server_port)
     try:
         feeds = (("CleverCAD", job.clevercad_path), ("HASTUS", job.hastus_path),
                  ("Final GTFS", job.final_path), ("HASTUS rail", job.rail_path))
@@ -138,6 +164,7 @@ def _run_job(job: Job) -> None:
                         job.status, job.progress = 'complete', 'Ready — reopened saved audit'
                         job.progress_percent = 100
                         job.elapsed_seconds = round(time.monotonic()-job.started_at, 1)
+                    log_event(f"Run {job.id} complete: {job.report['decision']} (reopened saved audit, {job.elapsed_seconds}s)", port=job.server_port)
                     return
                 job.audit_cache_status = 'Running fresh checks (no matching saved audit, or fresh checks requested).'
             except (OSError, ValueError) as exc:
@@ -277,11 +304,13 @@ def _run_job(job: Job) -> None:
             job.progress = "Ready"
             job.progress_percent = 100
             job.elapsed_seconds = round(time.monotonic()-job.started_at, 1)
+        log_event(f"Run {job.id} complete: {job.report['decision']} ({job.elapsed_seconds}s)", port=job.server_port)
     except Exception as exc:  # Last-resort isolation for the web worker.
         with job.lock:
             job.error = f"{type(exc).__name__}: {exc}"
             job.status = "failed"
             job.elapsed_seconds = round(time.monotonic()-job.started_at, 1)
+        log_event(f"Run {job.id} failed: {job.error}", port=job.server_port)
 
 
 def _find_job(job_id: str) -> Job | None:
@@ -293,7 +322,7 @@ class ValidatorHandler(BaseHTTPRequestHandler):
     server_version = f"GTFSValidator/{__version__}"
 
     def log_message(self, format: str, *args: Any) -> None:
-        print(f"[{self.log_date_time_string()}] {format % args}")
+        log_event(format % args, port=self.server.server_port)
 
     def _security_headers(self, content_type: str) -> None:
         self.send_header("Content-Type", content_type)
@@ -323,6 +352,8 @@ class ValidatorHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed_url = urlparse(self.path)
         path = parsed_url.path
+        if path == '/api/instance':
+            return self._json(HTTPStatus.OK, {'instance_id':INSTANCE_ID,'pid':os.getpid(),'port':self.server.server_port,'version':__version__})
         if editor_web.get(self,path,parse_qs(parsed_url.query)):return
         if path == "/api/cache":
             return self._json(HTTPStatus.OK, cache_info())
@@ -686,6 +717,7 @@ class ValidatorHandler(BaseHTTPRequestHandler):
             release_policy=payload.get("release_policy", True) is True,
             mobility_jar=normalize_path(payload.get("mobility_jar", "")),
             sort_reference=normalize_path(payload.get("sort_reference", "")),
+            server_port=self.server.server_port,
         )
         with JOBS_LOCK:
             JOBS[job.id] = job
@@ -742,26 +774,34 @@ class ValidatorHandler(BaseHTTPRequestHandler):
 
 
 def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False) -> None:
+    global INSTANCE_PORT
     try:
-        server = ThreadingHTTPServer((host, port), ValidatorHandler)
+        server = ValidatorServer((host, port), ValidatorHandler)
     except OSError as exc:
         if not (open_browser and host in {"127.0.0.1", "localhost", "::1"}
-                and (exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) == 10048)):
+                and port != 0 and (exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) == 10048
+                or (sys.platform == 'win32' and getattr(exc, 'winerror', None) == 10013))):
             raise
         # Keep existing sessions intact and open this download's code on its own port.
-        server = ThreadingHTTPServer((host, 0), ValidatorHandler)
-        print(f"Port {port} is already in use. Opening this copy on port {server.server_port}.")
+        server = ValidatorServer((host, 0), ValidatorHandler)
+        print(f"Port {port} is unavailable. Opening this copy on port {server.server_port}.", flush=True)
+    INSTANCE_PORT = server.server_port
     url_host = f"[{host}]" if ":" in host else host
     url = f"http://{url_host}:{server.server_port}"
-    print(f"GTFS Validator {__version__} is available at {url}")
-    print(f"Application folder: {PACKAGE_ROOT.parent}")
-    print("Press Ctrl+C to stop. Files stay on this computer.")
+    print(f"GTFS Validator {__version__} is available at {url}", flush=True)
+    print(f"Process ID: {os.getpid()} | Port: {server.server_port} | Instance: {INSTANCE_ID}", flush=True)
+    print(f"Application folder: {PACKAGE_ROOT.parent}", flush=True)
+    print("Press Ctrl+C to stop this instance. Files stay on this computer.", flush=True)
     if open_browser:
-        threading.Timer(0.4, webbrowser.open, args=(url,)).start()
+        browser_timer = threading.Timer(0.4, webbrowser.open_new_tab, args=(url,))
+        browser_timer.daemon = True
+        browser_timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if open_browser:browser_timer.cancel()
         server.server_close()
         clear_indexes()
+        INSTANCE_PORT = None

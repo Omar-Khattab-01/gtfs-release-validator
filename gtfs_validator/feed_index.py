@@ -25,12 +25,18 @@ from . import source_cache
 from .hastus_diagnostics import LOG_NAME, LOG_LIMIT, decode_log
 
 
+def _snapshot(source, destination):
+    try:os.link(source, destination)
+    except OSError:shutil.copyfile(source, destination)
+
+
 class FeedIndex:
     def __init__(self, path: str, workdir: Path | None = None):
         self.path = path
         self._temp = tempfile.TemporaryDirectory(prefix="gtfs-browse-", dir=workdir)
         self._cleanup = weakref.finalize(self, self._temp.cleanup)
         self.database = Path(self._temp.name) / "feed.sqlite"
+        self.saved_database = None
         self.columns: dict[str, list[str]] = {}
         self.files: list[dict] = []
         self.small_tables: dict[str, list[dict]] = {}
@@ -95,8 +101,18 @@ class FeedIndex:
     @classmethod
     def reopen(cls, path: str, database: Path) -> "FeedIndex":
         instance = cls.__new__(cls)
-        instance.path, instance.database = path, database
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        instance.path, instance.saved_database = path, database
+        try:instance._temp = tempfile.TemporaryDirectory(prefix='gtfs-browse-', dir=database.parent)
+        except OSError:instance._temp = tempfile.TemporaryDirectory(prefix='gtfs-browse-')
+        instance._cleanup = weakref.finalize(instance, instance._temp.cleanup)
+        instance.database = Path(instance._temp.name)/database.name
+        try:
+            # Saved databases are immutable. A private hard link costs no table
+            # copy and survives another process replacing/offloading the cache.
+            _snapshot(database, instance.database)
+        except BaseException:
+            instance._cleanup();raise
+        with closing(sqlite3.connect(instance.database.as_uri() + "?mode=ro", uri=True)) as db:
             metadata = json.loads(db.execute("SELECT data FROM metadata").fetchone()[0])
             if metadata["schema"] != cache_store.SCHEMA_VERSION:
                 raise ValueError("Outdated index schema")
@@ -109,7 +125,8 @@ class FeedIndex:
         instance.stops = {row.get("stop_id", ""): row for row in instance.small_tables.get("stops.txt", [])}
         instance.trip_ids = {row.get("trip_id", "") for row in instance.small_tables.get("trips.txt", [])}
         instance.cache_status, instance.cache_warning = "Reused saved index", ""
-        os.utime(database, None)
+        try:os.utime(database, None)
+        except OSError:pass
         return instance
 
     def _query(self, sql: str, parameters: tuple) -> list[dict]:
@@ -171,10 +188,13 @@ def get_index(path: str, *, persist: bool = False) -> FeedIndex:
     # Serialize first builds: concurrent clicks must not import the same ZIP twice.
     with _lock:
         index = _indexes.get(key)
-        if index is not None and persist and index.database.name.startswith('index-v2-'):
+        if index is not None and persist and index.saved_database:
             expected = f"index-v2-{source_cache.fingerprint(resolved)['sha256']}.sqlite"
-            if index.database.name != expected:
+            if index.saved_database.name != expected:
                 index = None
+            elif not index.saved_database.is_file():
+                index.saved_database = None
+                index.cache_status = 'Session only'
         if index is None or (persist and index.cache_status == "Session only"):
             destination = None
             warning = ""
@@ -194,8 +214,7 @@ def get_index(path: str, *, persist: bool = False) -> FeedIndex:
                 destination = None
                 if persist:
                     warning = f"Could not save index: {exc}"
-            new_session = index is None
-            if new_session:
+            if index is None:
                 try:
                     index = FeedIndex(str(resolved), destination.parent if destination else None)
                 except OSError as exc:
@@ -208,21 +227,21 @@ def get_index(path: str, *, persist: bool = False) -> FeedIndex:
             if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != key[1:]:
                 raise ValueError("Feed changed during indexing; rerun the audit")
             if destination and index.cache_status == "Session only":
-                active = {item.database for item in _live}
+                active = {item.saved_database or item.database for item in _live}
                 size = index.database.stat().st_size
                 result = cache_store.prune(active, reserve=size)
                 if result["bytes"] + size <= cache_store.MAX_BYTES:
                     try:
-                        # Copy before publication: existing HTTP readers may still use
+                        # Snapshot before publication: existing HTTP readers may still use
                         # the session file, including on Windows.
                         with tempfile.TemporaryDirectory(prefix="publish-", dir=destination.parent) as staging:
                             staged = Path(staging) / "feed.sqlite"
-                            shutil.copyfile(index.database, staged)
+                            _snapshot(index.database, staged)
                             os.replace(staged, destination)
-                        index.database = destination
+                        index.saved_database = destination
                         index.cache_status = "Saved for future sessions"
-                        if new_session:
-                            index._cleanup()
+                        # Keep the private live database. Another validator can
+                        # offload or republish the saved path without breaking it.
                     except OSError as exc:
                         warning = f"Could not save index: {exc}"
                 else:
@@ -238,7 +257,7 @@ def get_index(path: str, *, persist: bool = False) -> FeedIndex:
 
 def cache_info(remove_unused: bool = False) -> dict:
     with _lock:
-        active = {item.database for item in _live}
+        active = {item.saved_database or item.database for item in _live}
         cleanup = cache_store.prune(active, remove_all=True) if remove_unused else None
         items = cache_store.entries()
         paths = source_cache.paths_by_index()
@@ -254,10 +273,10 @@ def offload_cache(name=''):
     if name and (not cache_store.NAME.fullmatch(name) or not name.startswith('index-')):
         raise ValueError('Select a saved feed index')
     with _lock:
-        keys = [key for key in _indexes if not name or _indexes[key].database.name == name]
+        keys = [key for key in _indexes if not name or (_indexes[key].saved_database or _indexes[key].database).name == name]
         for key in keys:
             del _indexes[key]
-        protected = {item.database.name for item in _live}
+        protected = {(item.saved_database or item.database).name for item in _live}
         targets = {name} if name else {item['name'] for item in cache_store.entries()}
         if name and name not in protected:
             digest = name.removeprefix('index-v2-').removesuffix('.sqlite')

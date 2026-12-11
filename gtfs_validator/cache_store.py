@@ -1,7 +1,9 @@
 """Managed per-user cache. Only this application's named index files are removed."""
 import os
+import errno
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA_VERSION = 3
@@ -22,8 +24,55 @@ def entries() -> list[dict]:
     root = cache_root()
     if not root.exists():
         return []
-    return [{"name": path.name, "bytes": path.stat().st_size, "last_used": path.stat().st_mtime}
-            for path in root.iterdir() if NAME.fullmatch(path.name) and path.is_file() and not path.is_symlink()]
+    result = []
+    try:
+        for path in root.iterdir():
+            try:
+                if NAME.fullmatch(path.name) and path.is_file() and not path.is_symlink():
+                    info = path.stat()
+                    result.append({'name':path.name,'bytes':info.st_size,'last_used':info.st_mtime})
+            except OSError:
+                continue  # Another instance may have just offloaded this entry.
+    except OSError:
+        pass
+    return result
+
+
+@contextmanager
+def metadata_lock(timeout=10):
+    """Serialize short manifest updates across processes; the OS releases on exit.
+
+    The lock file is deliberately never unlinked: removing it while another
+    process holds it would create two independent locks for the same manifest.
+    """
+    root = cache_root()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (root/'source-paths.lock').open('a+b') as stream:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b'\0');stream.flush()
+        if os.name == 'nt':
+            import msvcrt
+            def lock():
+                stream.seek(0);msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            def unlock():
+                stream.seek(0);msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            def lock():fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            def unlock():fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                lock();break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Another validator instance is updating saved export paths') from exc
+                time.sleep(.05)
+        try:yield
+        finally:unlock()
 
 
 def prune(active: set[Path], *, remove_all: bool = False, reserve: int = 0) -> dict:

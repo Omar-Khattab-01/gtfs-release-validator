@@ -48,7 +48,7 @@ class FinalChecksTests(unittest.TestCase):
             path = Path(directory) / 'feed.zip'
             write_feed(path)
             index = feed_index.get_index(str(path), persist=True)
-            database = index.database
+            database = index.saved_database
             feed_index.clear_indexes()
             del index
             gc.collect()

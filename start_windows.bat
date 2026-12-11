@@ -28,5 +28,5 @@ if errorlevel 1 (
 )
 
 echo Starting the GTFS Validator from "%CD%"...
-py -3 -m gtfs_validator serve --open
+py -3 -u -m gtfs_validator serve --open
 if errorlevel 1 pause

@@ -70,7 +70,7 @@ class SavedPathTests(unittest.TestCase):
 
     def test_in_flight_reader_is_protected_then_can_be_offloaded(self):
         reader = feed_index.get_index(str(self.feed),persist=True)
-        database = reader.database
+        database = reader.saved_database
         result = feed_index.offload_cache(database.name)
         self.assertIn(database.name,result['cleanup']['skipped'])
         self.assertEqual(2,len(reader.lookup('stop_times.txt','t1')))

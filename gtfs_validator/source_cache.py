@@ -7,7 +7,7 @@ import re
 import tempfile
 import threading
 
-from .cache_store import cache_root
+from .cache_store import cache_root, metadata_lock
 
 LOCK = threading.RLock()
 
@@ -69,9 +69,13 @@ def fingerprint(path, *, verify=False):
             raise ValueError('Export changed while checking its saved index. Try reopening it again.')
         record = {'path': str(resolved), 'signature': before, 'sample': sample, 'sha256': digest}
         if record != saved:
-            data['sources'][key] = record
             try:
-                _write(data)
+                with metadata_lock():
+                    # Re-read after locking; another process may have added or
+                    # offloaded a different export while this ZIP was hashed.
+                    data = _read()
+                    data['sources'][key] = record
+                    _write(data)
             except OSError:
                 pass  # A read-only cache still permits ordinary validation.
         return {'path': str(resolved), 'sha256': digest}
@@ -104,10 +108,11 @@ def paths_by_index():
 
 def forget_indexes(names):
     with LOCK:
-        data = _read()
-        data['sources'] = {key: record for key, record in data['sources'].items()
-                           if isinstance(record, dict) and f"index-v2-{record.get('sha256', '')}.sqlite" not in names}
         try:
-            _write(data)
+            with metadata_lock():
+                data = _read()
+                data['sources'] = {key: record for key, record in data['sources'].items()
+                                   if isinstance(record, dict) and f"index-v2-{record.get('sha256', '')}.sqlite" not in names}
+                _write(data)
         except OSError:
             pass
