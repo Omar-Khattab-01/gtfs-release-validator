@@ -170,9 +170,12 @@ def diagnose(index, times, shapes, edited_context=None):
         stop_trips = defaultdict(set)
         # SQLite extracts only the stop ID; avoid constructing a Python dict
         # for every stop-time row merely to attribute a handful of warnings.
-        with closing(sqlite3.connect(index.database.as_uri()+'?mode=ro',uri=True)) as db:
-            for tid,stop in db.execute("SELECT parent,json_extract(data,'$.stop_id') FROM records WHERE name='stop_times.txt'"):
-                if stop in stop_entries:stop_trips[stop].add(tid)
+        if hasattr(index,'stop_trips'):
+            stop_trips.update(index.stop_trips)
+        else:
+            with closing(sqlite3.connect(index.database.as_uri()+'?mode=ro',uri=True)) as db:
+                for tid,stop in db.execute("SELECT parent,json_extract(data,'$.stop_id') FROM records WHERE name='stop_times.txt'"):
+                    if stop in stop_entries:stop_trips[stop].add(tid)
         trip_routes = {trip.get('trip_id',''):trip.get('route_id','') for trip in trips}
         for stop, entries in stop_entries.items():
             for entry in entries:

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from gtfs_validator.editor import dependency_findings
-from gtfs_validator.editor_ops import remove_routes,remove_services
+from gtfs_validator.editor_ops import consolidate,remove_routes,remove_services
 from gtfs_validator.editor_store import Store,fields,load_archive
 from test_validator import FILES,write_feed
 
@@ -113,6 +113,20 @@ class RouteRemovalTests(unittest.TestCase):
         self.assertEqual('r19',next(store.rows('routes.txt'))['route_id'])
         tuples.close();self.assertEqual(expected,list(store.values('routes.txt')))
         self.assertEqual([],list(store.values('absent.txt')))
+
+    def test_consolidation_looks_up_only_matching_route_references(self):
+        store=self.store({'routes.txt':FILES['routes.txt']+'duplicate,OCT,19,Duplicate route,3,000000,FFFFFF\n',
+            'trips.txt':FILES['trips.txt']+FILES['trips.txt'].split('\n',1)[1].replace('r19,','duplicate,').replace('t1,','t2,'),
+            'stop_times.txt':FILES['stop_times.txt']+FILES['stop_times.txt'].split('\n',1)[1].replace('t1,','t2,')})
+        before=self.rows(store,'stop_times.txt');original=store.rows
+        def bounded(name,where='',args=()):
+            self.assertTrue(where,'Consolidation loaded an entire table')
+            return original(name,where,args)
+        with patch.object(store,'rows',side_effect=bounded):consolidate(store,{'mapping':{'duplicate':'r19'}},[])
+        self.assertEqual({'r19'},store.ids('route'));self.assertEqual({'t1','t2'},store.ids('trip'))
+        self.assertEqual({'r19'},store.distinct('trips.txt','route_id'))
+        self.assertEqual(before,self.rows(store,'stop_times.txt'))
+        self.assertFalse(dependency_findings(store))
 
 
 if __name__=='__main__':unittest.main()

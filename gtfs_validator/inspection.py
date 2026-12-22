@@ -16,20 +16,28 @@ SOURCES = {'cad':'CleverCAD','hastus':'HASTUS','rail':'HASTUS rail','final':'Fin
 RAIL_TYPES = {'0','1','2','12'}
 
 
-def inspect_feed(path, source, technical=None, rail_names=(), full_validation=False, edited_context=None):
+def inspect_feed(path, source, technical=None, rail_names=(), full_validation=False, edited_context=None, streaming=False, progress=None):
     label=SOURCES[source]
-    result=technical or validate_feed(path,profile='oc-transpo' if source=='final' else 'source-inspection',max_findings=None if full_validation else 10_000)
-    try:index=get_index(path)
+    callbacks={'progress':lambda message,percent:progress(message)} if progress else {}
+    result=technical or validate_feed(path,profile='oc-transpo' if source=='final' else 'source-inspection',max_findings=None if full_validation else 10_000,**callbacks)
+    try:
+        if streaming:
+            from .inspection_index import InspectionIndex
+            index=InspectionIndex(path,progress)
+        else:index=get_index(path)
     except (OSError,ValueError,KeyError,UnicodeError,csv.Error,zipfile.BadZipFile,RuntimeError,sqlite3.Error) as exc:
         return {'source':source,'label':label,'path':path,'status':'unavailable','message':str(exc),
                 'validation':result.to_dict(),'files':[],'routes':[],'inventory':{}}
     routes=index.small_tables.get('routes.txt',[]);trips=index.small_tables.get('trips.txt',[])
     by_route=defaultdict(list)
     for row,trip in enumerate(trips,2):by_route[trip.get('route_id','')].append((row,trip))
-    with closing(sqlite3.connect(index.database.as_uri()+'?mode=ro',uri=True)) as db:
-        times={key:count for key,count in db.execute("SELECT parent,COUNT(*) FROM records INDEXED BY records_parent WHERE name='stop_times.txt' AND parent!='' GROUP BY parent")}
-        shapes={key:count for key,count in db.execute("SELECT parent,COUNT(*) FROM records INDEXED BY records_parent WHERE name='shapes.txt' AND parent!='' GROUP BY parent")}
-        counts={name:(db.execute('SELECT row_number FROM records WHERE name=? ORDER BY row_number DESC LIMIT 1',(name,)).fetchone() or [-1])[0]+1 for name in index.columns}
+    if streaming:
+        times=index.parents.get('stop_times.txt',{});shapes=index.parents.get('shapes.txt',{});counts=index.counts
+    else:
+        with closing(sqlite3.connect(index.database.as_uri()+'?mode=ro',uri=True)) as db:
+            times={key:count for key,count in db.execute("SELECT parent,COUNT(*) FROM records INDEXED BY records_parent WHERE name='stop_times.txt' AND parent!='' GROUP BY parent")}
+            shapes={key:count for key,count in db.execute("SELECT parent,COUNT(*) FROM records INDEXED BY records_parent WHERE name='shapes.txt' AND parent!='' GROUP BY parent")}
+            counts={name:(db.execute('SELECT row_number FROM records WHERE name=? ORDER BY row_number DESC LIMIT 1',(name,)).fetchone() or [-1])[0]+1 for name in index.columns}
     def add(rule,severity,title,message,file=None,row=None,key=None,route_id='',trip_ids=None,category='Technical'):
         result.add(rule,severity,category,title,message,file=file,row=row,key=key,
                    context={'route_id':route_id,'trip_ids':trip_ids or []})
@@ -133,7 +141,7 @@ def inspect_feed(path, source, technical=None, rail_names=(), full_validation=Fa
             'rail_routes':sum(row.get('route_type') in RAIL_TYPES for row in routes),'bus_routes':sum(row.get('route_type') in {'3','11'} for row in routes)}}
 
 
-def add_inspections(report, paths, final_technical=None, progress=None, full_validation=False, edited_context=None):
+def add_inspections(report, paths, final_technical=None, progress=None, full_validation=False, edited_context=None, streaming=False):
     inspections={}
     rail_names=set()
     if paths.get('rail'):
@@ -150,11 +158,13 @@ def add_inspections(report, paths, final_technical=None, progress=None, full_val
             technical.files=final_technical.get('files',{});technical.sha256=final_technical.get('sha256')
             technical.archive_size=final_technical.get('archive_size')
             for item in final_technical.get('findings',[]):technical.add(**item)
-        try:data=inspect_feed(path,source,technical,rail_names,full_validation=full_validation,edited_context=edited_context)
+        try:
+            kwargs={'streaming':True,'progress':progress} if streaming else {}
+            data=inspect_feed(path,source,technical,rail_names,full_validation=full_validation,edited_context=edited_context,**kwargs)
         except (OSError,ValueError,KeyError,UnicodeError,csv.Error,zipfile.BadZipFile,RuntimeError,sqlite3.Error) as exc:
             data={'source':source,'label':label,'path':path,'status':'failed','message':str(exc),'files':[],'routes':[],'inventory':{},'validation':{'counts':{},'findings':[],'files':{}}}
         inspections[source]=data
-        if data['status']=='failed':report.add('INS999','error','Individual inspection',f'{label} inspection did not complete',data['message'],context={'inspection_source':source})
+        if data['status'] in {'failed','unavailable'}:report.add('INS999','error','Individual inspection',f'{label} inspection did not complete',data['message'],context={'inspection_source':source})
         # Individual results retain their own identities; the aggregate offers navigation.
         for number,finding in enumerate(data['validation']['findings']):
             if source=='final' and not finding['rule_id'].startswith('INS'):continue

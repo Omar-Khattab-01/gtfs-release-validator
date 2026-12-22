@@ -150,8 +150,8 @@ editElement('day-add-service').addEventListener('change',editRenderAddInfo);
 function editDayOperation(action,sid){return {id:crypto.randomUUID(),type:'calendar',action,service_ids:[sid],route_ids:editElement('day-scope').value?[editElement('day-scope').value]:[],trip_ids:[],dates:{mode:'dates',dates:[...editState.focusDates]}};}
 async function editQuickStage(operation){
   if(editState.busy)return;
-  editState.operations.push(operation);editMarkDirty();editRenderOperations();await editPreview();
-  if(editState.report&&!editState.report.ready)editElement('status').textContent='This change needs attention. Open Review & download for details, or undo it.';
+  editState.operations.push(operation);editMarkDirty();editRenderOperations();await editPreview({stageOnly:true});
+  if(editState.report&&!editState.report.ready&&(!editState.report.staged||editState.report.errors.length))editElement('status').textContent='This change needs attention. Open Review & download for details, or undo it.';
 }
 editElement('day-add-button').addEventListener('click',async()=>{
   const sid=editElement('day-add-service').value;if(!sid||!editState.focusDates.length)return;

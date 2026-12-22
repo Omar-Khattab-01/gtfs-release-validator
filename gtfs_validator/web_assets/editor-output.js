@@ -16,7 +16,7 @@ function editValidateOutputName(){
   const result=editOutputName(editElement('output-name').value);editState.outputNameError=result.error;
   editElement('output-name-error').textContent=result.error;editElement('output-name').setAttribute('aria-invalid',String(!!result.error));
   editElement('output-name-hint').textContent=result.name&&!result.error?`Output filename: ${result.name}`:'Leave blank for an automatic name. The .zip extension is added if needed.';
-  editElement('generate').disabled=editState.busy||editState.dirty||!editState.report?.ready||!!result.error;
+  editElement('generate').disabled=editState.busy||editState.dirty||!editCanGenerate()||!!result.error;
   return result;
 }
 editElement('output-name').addEventListener('input',editValidateOutputName);
@@ -53,7 +53,7 @@ function editOutputArtifact(artifact){
 async function editGenerate(){
   if(editState.busy||editState.generating)return;
   try{
-    if(editState.dirty||!editState.report?.ready)throw Error('Preview the current operations successfully before creating the ZIP.');
+    if(editState.dirty||!editCanGenerate())throw Error('Preview the current operations successfully before creating the ZIP.');
     const revision=editState.report.revision;const name=editValidateOutputName();if(name.error)throw Error(name.error);
     editState.generating=true;editBusy(true);editElement('generation-result').classList.add('hidden');
     editOutputProgress({stage:'Preparing ZIP creation'});
@@ -67,6 +67,7 @@ async function editGenerate(){
     while(!artifact){
       const data=await editFetch('/'+editState.id+'/generation');
       if(data.revision&&data.revision!==revision)throw Error('The generation result belongs to another preview. Review the current changes before creating the ZIP.');
+      if(data.report?.revision===revision){editState.report=data.report;editRenderReview();}
       if(data.status==='complete'){artifact=data.artifact;if(!artifact)throw Error('ZIP creation completed without a downloadable result. Try creating it again.');break;}
       if(data.status==='failed')throw Error(data.error?.message||'ZIP creation failed. Your staged changes are intact.');
       if(data.status!=='running')throw Error('ZIP creation did not start. Your staged changes are intact; try creating it again.');

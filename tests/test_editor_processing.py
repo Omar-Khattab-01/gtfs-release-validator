@@ -62,6 +62,36 @@ class EditorProcessingTests(unittest.TestCase):
         edited=copy.deepcopy(one);edited['dates']['dates']=['2026-10-15']
         self.assertEqual(0,workspace.preview([edited,two])['processing']['retained_changes'])
 
+    def test_quick_staging_defers_zip_and_full_checks_until_verification(self):
+        workspace=self.workspace();one=change('one','2026-10-13');two=change('two','2026-10-14')
+        original=self.source.read_bytes()
+        with patch('gtfs_validator.editor.validate_feed',side_effect=AssertionError('Unexpected complete validation')),patch('gtfs_validator.editor.write_archive',side_effect=AssertionError('Unexpected ZIP rebuild')):
+            staged=workspace.preview([one],verify=False)
+            self.assertTrue(staged['staged']);self.assertFalse(staged['ready']);self.assertIsNone(staged['output_sha256'])
+            self.assertFalse((workspace.root/'preview.zip').exists())
+            staged_report=workspace.report_file();self.assertTrue(json.loads(staged_report.read_text())['summary']['staged'])
+            self.assertEqual(0,workspace.calendar(['2026-10-13'])['after'][0]['trip_count'])
+            appended=workspace.preview([one,two],verify=False)
+            self.assertEqual({'retained_changes':1,'applied_changes':1},appended['processing'])
+        with self.assertRaises(EditConflict):workspace.generate(workspace.revision)
+        from gtfs_validator.editor import calendar_edit
+        with patch('gtfs_validator.editor.calendar_edit',wraps=calendar_edit) as apply:
+            verified=workspace.preview([one,two]);self.assertEqual(0,apply.call_count)
+        self.assertTrue(verified['ready'],verified['errors']);self.assertFalse(verified['staged'])
+        self.assertTrue(json.loads(workspace.report_file().read_text())['summary']['ready'])
+        self.assertTrue(workspace.generate(workspace.revision)['sha256'])
+        undone=workspace.preview([one],verify=False);self.assertEqual(0,undone['processing']['retained_changes'])
+        self.assertEqual(1,workspace.calendar(['2026-10-14'])['after'][0]['trip_count'])
+        self.assertEqual(original,self.source.read_bytes())
+
+    def test_full_checks_reject_tampering_after_unverified_staging(self):
+        workspace=self.workspace();one=change('one','2026-10-13');workspace.preview([one],verify=False)
+        work=workspace.open_store()
+        try:work.db.execute(f'UPDATE {work.table("stops.txt")} SET stop_name=? WHERE _editor_n=1',('unlogged',))
+        finally:work.close()
+        with self.assertRaisesRegex(EditConflict,'Unrelated row changed'):workspace.preview([one])
+        self.assertTrue(workspace.report['staged']);self.assertFalse(workspace.report['ready'])
+
     def test_an_omitted_table_can_be_restored_by_a_later_change(self):
         workspace=self.workspace();remove={'id':'delete-exception','type':'resolve_record','file':'calendar_dates.txt','row_id':1,'action':'delete'}
         first=workspace.preview([remove]);self.assertTrue(first['ready'],first['errors'])

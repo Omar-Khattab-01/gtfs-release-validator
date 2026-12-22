@@ -173,8 +173,16 @@ def _run_job(job: Job) -> None:
             clear_indexes()
         index_errors = []
         supplied = [(label, path) for label, path in feeds if path]
+        # A single edited bus/final audit needs full validation and inventory,
+        # but not a second, JSON-heavy copy of every row for browsing. Build the
+        # browsing index only when the user opens the feed viewer. Rail's audit
+        # still requires its richer index and follows the established path.
+        streaming_inspection=bool(job.full_validation and job.edited_context is not None and len(supplied)==1 and not job.rail_path)
         for position, (label, path) in enumerate(supplied):
             if not path:
+                continue
+            if streaming_inspection:
+                job.index_status.append({'source':label,'status':'Browsing index will be prepared when opened','warning':''})
                 continue
             with job.lock:
                 job.progress = f"Preparing {label}"
@@ -197,7 +205,11 @@ def _run_job(job: Job) -> None:
         if job.clevercad_path and job.hastus_path:
             report = validate_merge(job.clevercad_path, job.hastus_path, job.final_path, rail_path=job.rail_path or None, progress=comparison_progress)
         else:
-            report = (validate_feed(job.final_path,max_findings=None) if job.full_validation else validate_feed(job.final_path)) if job.final_path else ValidationReport(source_path=job.hastus_path or job.clevercad_path or job.rail_path,profile='source-preflight',max_findings=None if job.full_validation else 10_000)
+            def technical_progress(message,percent):
+                with job.lock:job.progress=message
+            kwargs={'max_findings':None} if job.full_validation else {}
+            if streaming_inspection:kwargs['progress']=technical_progress
+            report = validate_feed(job.final_path,**kwargs) if job.final_path else ValidationReport(source_path=job.hastus_path or job.clevercad_path or job.rail_path,profile='source-preflight',max_findings=None if job.full_validation else 10_000)
             if job.final_path:
                 report.stats['final_technical_findings']=[item.to_dict() for item in report.findings]
             if job.rail_path:
@@ -223,7 +235,9 @@ def _run_job(job: Job) -> None:
         final_snapshot={'files':dict(report.files),'sha256':report.sha256,'archive_size':report.archive_size,
                         'findings':report.stats.get('final_technical_findings',[])} if job.final_path else None
         inspection_args=(report,{'cad':job.clevercad_path,'hastus':job.hastus_path,'rail':job.rail_path,'final':job.final_path},final_snapshot,inspection_progress)
-        if job.full_validation:add_inspections(*inspection_args,full_validation=True,edited_context=job.edited_context)
+        if job.full_validation:
+            kwargs={'streaming':True} if streaming_inspection else {}
+            add_inspections(*inspection_args,full_validation=True,edited_context=job.edited_context,**kwargs)
         else:add_inspections(*inspection_args)
         if job.final_path and not (job.clevercad_path and job.hastus_path):
             for source,path in (('cad',job.clevercad_path),('hastus',job.hastus_path)):

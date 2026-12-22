@@ -135,60 +135,53 @@ def verify_rows(base,work):
 
 
 def verify_archive(path,original,store):
-    changed={row[0] for row in store.db.execute('SELECT DISTINCT file FROM _changes')}
+    from .editor_packaging import verify_packaging
+    from .editor_text import serialization_plan,verify_csv
     comparisons=[]
     with zipfile.ZipFile(original) as source,zipfile.ZipFile(path) as output:
         if output.testzip():raise EditConflict('Output ZIP integrity check failed')
         omitted={name for name,item in store.meta.items() if item.get('omit')}
-        expected=(set(source.namelist())|set(store.meta))-omitted
-        if set(output.namelist())!=expected:raise EditConflict('Unexpected output member names')
+        modified=serialization_plan(store,source)
+        packaging=verify_packaging(original,path,modified,omitted)
         for info in output.infolist():
-            if info.create_system!=3 or (info.external_attr>>16)!=(stat.S_IFREG|0o644):raise EditConflict('Output member is not a regular Unix file stored as 0644',file=info.filename)
             name=info.filename
-            if name not in changed and name in source.namelist():
+            if name not in modified and name in source.namelist():
                 with source.open(name) as a,output.open(name) as b:
                     while True:
                         left,right=a.read(1024*1024),b.read(1024*1024)
                         if left!=right:raise EditConflict('Unrelated member content changed',file=name)
                         if not left:break
-                comparisons.append({'file':name,'content':'byte-identical'})
+                comparisons.append({'file':name,'content':'byte-identical; original compressed entry preserved'})
             elif name=='locations.geojson':
                 actual=json.loads(output.read(name).decode('utf-8-sig'))['features']
                 expected_rows=[json.loads(row['feature']) for row in store.rows(name)]
                 if actual!=expected_rows:raise EditConflict('GeoJSON output differs from staged records')
                 comparisons.append({'file':name,'content':'all features verified'})
-            else:
-                item=store.meta[name]
-                with output.open(name) as raw:
-                    reader=csv.reader(io.TextIOWrapper(raw,encoding=item['encoding'],newline=''))
-                    if next(reader)!=item['headers']:raise EditConflict('Output header differs from the staging store',file=name)
-                    wanted=iter(store.values(name));count=0
-                    for values in reader:
-                        row=next(wanted,None)
-                        if row is None or tuple(values)!=row:raise EditConflict('Serialized row or field differs from staged data',file=name,row=count+2)
-                        count+=1
-                    if next(wanted,None) is not None:raise EditConflict('Output rows were truncated',file=name)
-                comparisons.append({'file':name,'content':'every row and field verified','rows':count})
-        # Permission-aware extraction: apply the stored regular-file mode and
-        # verify the resulting POSIX permissions. No process-wide umask change.
+            else:comparisons.append(verify_csv(store,source,output,name))
         with tempfile.TemporaryDirectory(prefix='gtfs-editor-extract-') as folder:
             extracted=[]
             for info in output.infolist():
                 target=Path(folder)/info.filename
                 with output.open(info) as incoming,target.open('xb') as outgoing:shutil.copyfileobj(incoming,outgoing)
-                if os.name!='nt':target.chmod(stat.S_IMODE(info.external_attr>>16))
+                # DOS attributes contain no Unix mode. Never turn those into
+                # invented stored permissions; report the host extraction mode.
+                stored_mode=stat.S_IMODE(info.external_attr>>16) if info.create_system==3 and info.external_attr>>16 else None
+                if os.name!='nt' and stored_mode is not None:target.chmod(stored_mode)
                 mode=stat.S_IMODE(target.stat().st_mode)
-                if os.name!='nt' and mode!=0o644:raise EditConflict('Extracted file mode is not 0644',file=info.filename)
-                extracted.append({'file':info.filename,'mode':format(mode,'04o') if os.name!='nt' else None})
-        additions=sorted(expected-set(source.namelist()))
+                if os.name!='nt' and stored_mode is not None and mode!=stored_mode:raise EditConflict('Extracted file mode differs from its stored original mode',file=info.filename)
+                extracted.append({'file':info.filename,'mode':format(mode,'04o') if os.name!='nt' else None,'expected_stored_mode':format(stored_mode,'04o') if stored_mode is not None else None})
+        additions=sorted(set(output.namelist())-set(source.namelist()))
     zipinfo=shutil.which('zipinfo');tool={'status':'not_available'}
     if zipinfo:
         result=subprocess.run([zipinfo,'-l',str(path)],capture_output=True,text=True,timeout=60)
-        if result.returncode or any(not line.startswith('-rw-r--r--') for line in result.stdout.splitlines() if re.match(r'^[-dlcbps][rwx-]{9}\s',line)):
-            raise EditConflict('zipinfo permission verification failed')
         tool={'status':'passed','output':result.stdout}
+        if result.returncode:
+            before=subprocess.run([zipinfo,'-l',str(original)],capture_output=True,text=True,timeout=60)
+            normalize=lambda text,filename:text.replace(str(filename),'<archive>')
+            if result.returncode!=1 or before.returncode!=1 or normalize(result.stderr,path)!=normalize(before.stderr,original):raise EditConflict('zipinfo archive verification failed')
+            tool.update(status='passed_with_original_warning',warning=result.stderr)
     return {'integrity':'passed','member_additions':additions,'member_removals':sorted(omitted),
-            'content_comparisons':comparisons,'stored_permissions':'all regular files 0644','zipinfo':tool,
+            'content_comparisons':comparisons,'stored_permissions':'original ZIP platform and permission attributes preserved','packaging':packaging,'zipinfo':tool,
             'extraction':{'status':'passed' if os.name!='nt' else 'POSIX permissions cannot be verified on Windows','files':extracted}}
 
 
@@ -201,7 +194,7 @@ class EditorWorkspace:
         self.destination=load_archive(destination,self.root/'base.sqlite',progress=progress)
         self.source=load_archive(source,self.root/'source.sqlite',origin='imported',progress=progress) if source else None
         self.progress('Checking the original GTFS',None)
-        self.baseline_validation=validate_feed(destination,profile='source-inspection',max_findings=None).to_dict()
+        self.baseline_validation=validate_feed(destination,profile='source-inspection',max_findings=None,progress=self.progress).to_dict()
         base=Store(self.root/'base.sqlite')
         try:
             self.progress('Checking original references and duplicate records',None)
@@ -220,18 +213,19 @@ class EditorWorkspace:
         for item in (self.destination,self.source):
             if item and sha256(item['path'])!=item['sha256']:raise EditConflict('An input archive changed; open a new editing workspace',path=item['path'])
 
-    def preview(self,operations):
+    def preview(self,operations,*,verify=True):
         with self.lock:
             self.progress('Checking unchanged input archives',None)
             self.paths_unchanged()
             if not isinstance(operations,list) or len(operations)>100:raise EditConflict('Stage up to 100 operations')
             ids=[item.get('id') for item in operations if isinstance(item,dict)]
             if len(ids)!=len(operations) or not all(isinstance(value,str) and value for value in ids) or len(set(ids))!=len(ids):raise EditConflict('Each staged operation needs a unique ID')
-            reuse=(self.report is not None and self.report['ready'] and self._preview_state is not None
-                   and len(operations)>len(self.operations) and operations[:len(self.operations)]==self.operations)
+            reuse=(self.report is not None and (self.report['ready'] or self.report.get('staged') and not self.report['errors']) and self._preview_state is not None
+                   and operations[:len(self.operations)]==self.operations
+                   and (len(operations)>len(self.operations) or verify and self.report.get('staged') and operations==self.operations))
             retained=len(self.operations) if reuse else 0
             self.artifact=None
-            if retained:self.progress(f'Keeping {retained} verified '+('change' if retained==1 else 'changes')+'; preparing the new changes',None)
+            if retained:self.progress(f'Keeping {retained} staged '+('change' if retained==1 else 'changes')+'; preparing the current result',None)
             temporary=self.root/'next.sqlite';temporary.unlink(missing_ok=True);shutil.copy2(self.root/('work.sqlite' if reuse else 'base.sqlite'),temporary)
             work=Store(temporary);base=Store(self.root/'base.sqlite');source=Store(self.root/'source.sqlite') if self.source else None
             notices=copy.deepcopy(self.report['notices']) if reuse else []
@@ -294,14 +288,16 @@ class EditorWorkspace:
                         del notices[snapshot:]
                         errors.append({'operation':operation['id'],'message':str(exc),'details':getattr(exc,'details',{})})
                 work.operation='';work.db.commit()
-                self.progress('Checking references and every unchanged row',None)
-                before_keys={issue_key(item):item.get('count',1) for item in self.baseline_dependencies}
-                references_after=dependency_findings(work)
-                introduced_refs=[item for item in references_after if item.get('count',1)>before_keys.get(issue_key(item),0)]
-                invalid_exceptions=[item for item in references_after if item['kind']=='duplicate_key' and item['file']=='calendar_dates.txt']
-                if invalid_exceptions:errors.append({'message':'Dated exceptions contain duplicate service/date records. Resolve the exact rows before generating output.','details':{'findings':invalid_exceptions}})
-                if introduced_refs:errors.append({'message':'The staged edit introduces unresolved references or duplicate records. Resolve these records before output.','details':{'findings':introduced_refs[:100],'count':len(introduced_refs)}})
-                ledger=verify_rows(base,work)
+                references_after=[];introduced_refs=[];ledger={'status':'pending','changed_rows_verified':0,'unlogged_rows':'not checked yet'}
+                if verify:
+                    self.progress('Checking references and every unchanged row',None)
+                    before_keys={issue_key(item):item.get('count',1) for item in self.baseline_dependencies}
+                    references_after=dependency_findings(work)
+                    introduced_refs=[item for item in references_after if item.get('count',1)>before_keys.get(issue_key(item),0)]
+                    invalid_exceptions=[item for item in references_after if item['kind']=='duplicate_key' and item['file']=='calendar_dates.txt']
+                    if invalid_exceptions:errors.append({'message':'Dated exceptions contain duplicate service/date records. Resolve the exact rows before generating output.','details':{'findings':invalid_exceptions}})
+                    if introduced_refs:errors.append({'message':'The staged edit introduces unresolved references or duplicate records. Resolve these records before output.','details':{'findings':introduced_refs[:100],'count':len(introduced_refs)}})
+                    ledger=verify_rows(base,work)
                 active,_=services(work)
                 for row in work.rows('feed_info.txt'):
                     low=row.get('feed_start_date');high=row.get('feed_end_date')
@@ -312,19 +308,22 @@ class EditorWorkspace:
                 for name in work.meta:
                     if name not in mandatory and base.count(name)>0 and work.count(name)==0 and work.db.execute('SELECT 1 FROM _changes WHERE file=? AND after IS NULL LIMIT 1',(name,)).fetchone():
                         item=dict(work.meta[name]);item['omit']=True;work.save_meta(name,item)
-                self.progress('Writing the staged ZIP',None);write_archive(work,self.destination['path'],candidate)
-                self.progress('Verifying ZIP contents and permissions',None)
-                archive=verify_archive(candidate,self.destination['path'],work)
-                self.progress('Validating the corrected export',None)
-                validation=validate_feed(candidate,profile='source-inspection',max_findings=None).to_dict()
-                previous=self.baseline_signatures;after=validation_signatures(validation,work)
-                new_counts=after-previous;new_findings=[]
-                for signature,count in new_counts.items():
-                    new_findings.append({'rule_id':signature[0],'severity':signature[1],'file':signature[2],'stable_row_id':signature[3],'observed':signature[4],'expected':signature[5],'count':count})
-                serious=[item for item in new_findings if item['severity'] in {'blocker','error'}]
-                if serious:errors.append({'message':'The edit introduces validation errors. Resolve these before generating output.','details':{'findings':serious}})
-                if validation.get('suppressed_findings') or self.baseline_validation.get('suppressed_findings'):
-                    errors.append({'message':'The core validator reached its finding limit; a complete defect comparison is unavailable.'})
+                archive={'status':'pending','stored_permissions':'not checked yet','extraction':{'status':'not checked yet'}}
+                validation={'counts':None,'findings':[],'suppressed_findings':0};new_findings=[]
+                if verify:
+                    self.progress('Writing the staged ZIP',None);write_archive(work,self.destination['path'],candidate)
+                    self.progress('Verifying ZIP contents and permissions',None)
+                    archive=verify_archive(candidate,self.destination['path'],work)
+                    self.progress('Validating the corrected export',None)
+                    validation=validate_feed(candidate,profile='source-inspection',max_findings=None,progress=self.progress).to_dict()
+                    previous=self.baseline_signatures;after=validation_signatures(validation,work)
+                    new_counts=after-previous;new_findings=[]
+                    for signature,count in new_counts.items():
+                        new_findings.append({'rule_id':signature[0],'severity':signature[1],'file':signature[2],'stable_row_id':signature[3],'observed':signature[4],'expected':signature[5],'count':count})
+                    serious=[item for item in new_findings if item['severity'] in {'blocker','error'}]
+                    if serious:errors.append({'message':'The edit introduces validation errors. Resolve these before generating output.','details':{'findings':serious}})
+                    if validation.get('suppressed_findings') or self.baseline_validation.get('suppressed_findings'):
+                        errors.append({'message':'The core validator reached its finding limit; a complete defect comparison is unavailable.'})
                 file_changes=[]
                 for name in sorted(set(base.meta)|set(work.meta)):
                     counts={'added':0,'removed':0,'updated':0}
@@ -343,7 +342,7 @@ class EditorWorkspace:
                                                        'routes_losing_service':sorted({route['route_id'] for route in left['routes']}-{route['route_id'] for route in right['routes']})})
                 self.paths_unchanged();work.db.commit()
                 revision=hashlib.sha256(encode({'operations':operations,'destination':self.destination['sha256'],'source':self.source['sha256'] if self.source else None}).encode()).hexdigest()[:20]
-                report={'revision':revision,'ready':not errors,'operations':operations,'errors':errors,'notices':notices,
+                report={'revision':revision,'ready':verify and not errors,'staged':not verify,'operations':operations,'errors':errors,'notices':notices,
                              'processing':{'retained_changes':retained,'applied_changes':len(operations)-retained},
                              'record_actions':dict(Counter(row[0] for row in work.db.execute("SELECT action FROM _crosswalk WHERE namespace<>'import_selection'"))),
                              'files':file_changes,'content_verification':ledger,'archive_verification':archive,
@@ -351,14 +350,15 @@ class EditorWorkspace:
                              'validation':{'profile':'source-inspection','before_counts':self.baseline_validation['counts'],'after_counts':validation['counts'],'introduced':new_findings,'findings':validation['findings'],'suppressed_findings':validation['suppressed_findings']},
                              'limitations':self.destination['limitations']+(self.source['limitations'] if self.source else []),
                              'calendar':{'first_date':first,'last_date':last,'changed_dates':changed_days},
-                             'inputs':{'destination':self.destination,'source':self.source},'output_sha256':sha256(candidate)}
+                             'inputs':{'destination':self.destination,'source':self.source},'output_sha256':sha256(candidate) if verify else None}
             finally:
                 work.close();base.close()
                 if source:source.close()
             temporary.replace(self.root/'work.sqlite')
+            (self.root/('change-report-'+revision+'.json')).unlink(missing_ok=True)
             self.report=report;self.operations=copy.deepcopy(operations);self.revision=revision
             self._preview_state={'selected_dates':selected_dates,'calendar_plans':calendar_plans}
-            self.progress('Preview ready',100)
+            self.progress('Preview ready' if verify else 'Changes staged; verification runs when creating the ZIP',100)
             return self.report
 
     def open_store(self,which='destination'):

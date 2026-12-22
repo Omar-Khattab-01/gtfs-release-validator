@@ -9,6 +9,7 @@ import tempfile
 import zipfile
 from collections import Counter, defaultdict
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator
 
@@ -411,6 +412,7 @@ def _process_stop_times(
     report: ValidationReport,
     trip_ids: set[str],
     stop_ids: set[str],
+    progress=None,
 ) -> None:
     file_name = "stop_times.txt"
     if file_name not in archive.namelist():
@@ -427,12 +429,29 @@ def _process_stop_times(
         connection = sqlite3.connect(str(Path(temp_dir) / "stop_times.sqlite3"))
         connection.execute("PRAGMA journal_mode=OFF")
         connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA cache_size=-65536")
         connection.execute(
             "CREATE TABLE stop_times (trip_id TEXT NOT NULL, seq INTEGER NOT NULL, row_no INTEGER NOT NULL, arrival INTEGER, departure INTEGER, stop_id TEXT NOT NULL, PRIMARY KEY (trip_id, seq)) WITHOUT ROWID"
         )
         connection.execute("BEGIN")
+        batch=[]
+        parse_time=lru_cache(maxsize=16384)(_time_seconds)
+        def flush():
+            if not batch:return
+            # Most exports have unique sequences. For a batch containing a
+            # duplicate, recover each occurrence from the retained first row.
+            inserted=connection.executemany('INSERT OR IGNORE INTO stop_times VALUES (?, ?, ?, ?, ?, ?)',batch).rowcount
+            if inserted<len(batch):
+                for record in batch:
+                    first=connection.execute('SELECT row_no FROM stop_times WHERE trip_id=? AND seq=?',record[:2]).fetchone()[0]
+                    if first!=record[2]:
+                        report.add('TIME004','error','Stop times','Duplicate stop sequence within trip',
+                                   f'Trip {record[0]!r} contains stop_sequence {record[1]} more than once.',
+                                   file=file_name,row=record[2],key=f'{record[0]}:{record[1]}')
+            batch.clear()
         for row_number, row in iterator:
             row_count += 1
+            if progress and row_count%250000==0:progress(f'Checking stop_times.txt: {row_count:,} rows',None)
             _check_enums(file_name, row_number, row, report)
             trip_id = row["trip_id"].strip()
             stop_id = row["stop_id"].strip()
@@ -481,8 +500,8 @@ def _process_stop_times(
                 )
                 continue
 
-            arrival = _time_seconds(arrival_text) if arrival_text else None
-            departure = _time_seconds(departure_text) if departure_text else None
+            arrival = parse_time(arrival_text) if arrival_text else None
+            departure = parse_time(departure_text) if departure_text else None
             for column, text_value, parsed in (
                 ("arrival_time", arrival_text, arrival),
                 ("departure_time", departure_text, departure),
@@ -511,24 +530,12 @@ def _process_stop_times(
                     key=f"{trip_id}:{sequence}",
                     observed=f"{arrival_text} → {departure_text}",
                 )
-            try:
-                connection.execute(
-                    "INSERT INTO stop_times VALUES (?, ?, ?, ?, ?, ?)",
-                    (trip_id, sequence, row_number, arrival, departure, stop_id),
-                )
-            except sqlite3.IntegrityError:
-                report.add(
-                    "TIME004",
-                    "error",
-                    "Stop times",
-                    "Duplicate stop sequence within trip",
-                    f"Trip {trip_id!r} contains stop_sequence {sequence} more than once.",
-                    file=file_name,
-                    row=row_number,
-                    key=f"{trip_id}:{sequence}",
-                )
+            batch.append((trip_id,sequence,row_number,arrival,departure,stop_id))
+            if len(batch)>=5000:flush()
+        flush()
         connection.commit()
 
+        if progress:progress('Checking times in trip and stop order',None)
         previous_trip = None
         previous_departure = None
         for trip_id, sequence, row_number, arrival, departure in connection.execute(
@@ -581,7 +588,7 @@ def _check_duplicate_route_numbers(routes, agencies, trips, report):
                    context={'route_short_name':number,'agency_id':agency,'route_type':mode,'route_ids':ids,'duplicate_routes':records})
 
 
-def validate_feed(path: str | Path, profile: str = "oc-transpo", *, max_findings: int | None = 10_000) -> ValidationReport:
+def validate_feed(path: str | Path, profile: str = "oc-transpo", *, max_findings: int | None = 10_000, progress=None) -> ValidationReport:
     source = Path(path).expanduser().resolve()
     report = ValidationReport(source_path=str(source), profile=profile, max_findings=max_findings)
     if not source.exists() or not source.is_file():
@@ -611,6 +618,7 @@ def validate_feed(path: str | Path, profile: str = "oc-transpo", *, max_findings
             "calendar.txt",
             "calendar_dates.txt",
         ):
+            if progress:progress('Checking '+file_name,None)
             _, rows = _load_table(archive, file_name, report)
             tables[file_name] = rows
 
@@ -622,6 +630,7 @@ def validate_feed(path: str | Path, profile: str = "oc-transpo", *, max_findings
         trip_rows = tables["trips.txt"]
         calendar_rows = tables["calendar.txt"]
         calendar_date_rows = tables["calendar_dates.txt"]
+        if progress:progress('Checking shapes.txt',None)
         shape_ids = _load_shapes(archive, report)
 
         route_ids = {row.get("route_id", "").strip() for row in route_rows}
@@ -674,11 +683,13 @@ def validate_feed(path: str | Path, profile: str = "oc-transpo", *, max_findings
                     row=row_number,
                     key=trip_id,
                 )
+        if progress:progress('Checking stop_times.txt',None)
         _process_stop_times(
             archive,
             report,
             trip_ids,
             stop_ids,
+            progress,
         )
 
         used_shape_ids = {row.get("shape_id", "").strip() for row in trip_rows if row.get("shape_id", "").strip()}

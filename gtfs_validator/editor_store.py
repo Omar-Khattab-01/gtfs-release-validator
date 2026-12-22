@@ -8,7 +8,6 @@ import json
 from pathlib import Path
 import sqlite3
 import stat
-import struct
 import zipfile
 
 from .editor_schema import KNOWN, ENTITIES, OWNERS, REFS, KEYS, references
@@ -152,6 +151,7 @@ def load_archive(path,database,origin='destination',progress=None):
                     store.ensure(name,['location_id','feature'])
                     item=dict(store.meta[name]);item['geojson']={key:value for key,value in data.items() if key!='features'};store.save_meta(name,item)
                     for line,feature in enumerate(data.get('features',[]),1):store.add(name,{'location_id':str(feature['id']),'feature':encode(feature)},origin,line)
+                    store.save_meta(name,{**store.meta[name],'original_rows':len(data.get('features',[]))})
                     continue
                 with archive.open(name) as raw:sample=raw.read(65536)
                 encoding='utf-8-sig' if sample.startswith(b'\xef\xbb\xbf') else 'utf-8'
@@ -180,6 +180,7 @@ def load_archive(path,database,origin='destination',progress=None):
                             if progress:progress(f'Reading {name}: {inserted:,} rows',min(99,100*raw.tell()/max(1,info.file_size)))
                     if batch:store.db.executemany(sql,batch);inserted+=len(batch)
                     if progress:progress(f'Read {name}: {inserted:,} rows',100)
+                store.save_meta(name,{**store.meta[name],'original_rows':inserted,'original_headers':headers[:]})
                 keys=[col for col in KEYS.get(name,()) if col in columns]
                 if len(keys)>1:
                     if progress:progress('Indexing '+name+' for duplicate and record checks',None)
@@ -197,33 +198,9 @@ def load_archive(path,database,origin='destination',progress=None):
 
 
 def write_archive(store,original,output):
-    touched={row[0] for row in store.db.execute('SELECT DISTINCT file FROM _changes')}
-    with zipfile.ZipFile(original) as source,zipfile.ZipFile(output,'x',compression=zipfile.ZIP_DEFLATED) as target:
-        target.comment=source.comment
-        originals={item.filename:item for item in source.infolist()}
-        for name in list(originals)+[item for item in store.meta if item not in originals]:
-            if store.meta.get(name,{}).get('omit'):continue
-            info=zipfile.ZipInfo(name,date_time=originals[name].date_time if name in originals else (2000,1,1,0,0,0))
-            info.create_system=3;info.external_attr=(stat.S_IFREG|0o644)<<16;info.compress_type=zipfile.ZIP_DEFLATED
-            if name in originals:info.comment=originals[name].comment
-            if name in originals:
-                info.internal_attr=originals[name].internal_attr
-                extra=originals[name].extra;kept=[]
-                while len(extra)>=4:
-                    kind,length=struct.unpack('<HH',extra[:4]);chunk=extra[:4+length]
-                    if len(chunk)!=4+length:break
-                    if kind in {0x5455,0x000a}:kept.append(chunk) # timestamps only; no legacy modes
-                    extra=extra[4+length:]
-                info.extra=b''.join(kept)
-            with target.open(info,'w',force_zip64=True) as raw:
-                if name in originals and name not in touched:
-                    with source.open(name) as incoming:
-                        for block in iter(lambda:incoming.read(1024*1024),b''):raw.write(block)
-                elif name=='locations.geojson':
-                    data={**store.meta[name].get('geojson',{'type':'FeatureCollection'}),'features':[json.loads(row['feature']) for row in store.rows(name)]}
-                    raw.write(encode(data).encode('utf-8'))
-                else:
-                    item=store.meta[name]
-                    with io.TextIOWrapper(raw,encoding=item['encoding'],newline='') as text:
-                        writer=csv.writer(text,lineterminator=item['eol']);writer.writerow(item['headers'])
-                        writer.writerows(store.values(name))
+    from .editor_packaging import write_preserved
+    from .editor_text import serialization_plan
+    with zipfile.ZipFile(original) as source:
+        modified=serialization_plan(store,source)
+        omitted={name for name,item in store.meta.items() if item.get('omit')}
+        write_preserved(original,output,modified,omitted)

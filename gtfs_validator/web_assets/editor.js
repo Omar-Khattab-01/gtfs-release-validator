@@ -1,5 +1,6 @@
 const editElement=id=>document.getElementById('editor-'+id);
 const editState={id:'',operations:[],report:null,catalog:null,source:null,selected:new Set(),routeChoices:{},consolidation:{},attributes:{},calendarDates:new Set(),busy:false,dirty:true,exceptionOffset:0,changeOffset:0,calendar:null,originalDates:[],pollSerial:0,calendarRequest:0};
+function editCanGenerate(){return !!(editState.report?.ready||(editState.report?.staged&&!editState.report.errors?.length));}
 const editNames={remove_services:'Remove service IDs from export',calendar:'Change service dates',remove_routes:'Remove routes',consolidate_routes:'Consolidate route IDs',import:'Import selected service',feed_dates:'Adjust declared feed dates',resolve_record:'Resolve a record'};
 const editEscape=escapeHtml;
 const editList=value=>String(value||'').split(/[\s,;]+/).filter(Boolean);
@@ -24,7 +25,7 @@ async function editFetch(endpoint='',payload){
 function editBusy(busy){
   editState.busy=busy;editElement('progress').classList.toggle('hidden',!busy||editState.generating);
   for(const id of ['load','stage','preview','undo','generate','close'])editElement(id).disabled=busy||(!editState.id&&id!=='load');
-  editElement('generate').disabled=busy||editState.dirty||!editState.report?.ready||!!editState.outputNameError;
+  editElement('generate').disabled=busy||editState.dirty||!editCanGenerate()||!!editState.outputNameError;
   editElement('undo').disabled=busy||!editState.operations.length;
   if(typeof editFriendlyBusy==='function')editFriendlyBusy(busy);
   if(typeof editOutputBusy==='function')editOutputBusy(busy);
@@ -108,7 +109,7 @@ editElement('operations').addEventListener('click',event=>{
   else {const other=index+(action==='up'?-1:1);[editState.operations[index],editState.operations[other]]=[editState.operations[other],editState.operations[index]];}
   editMarkDirty();editRenderOperations();
 });
-editElement('undo').addEventListener('click',()=>{editState.operations.pop();editMarkDirty();editRenderOperations();if(['calendar','manage'].includes(editState.view))editPreview();});
+editElement('undo').addEventListener('click',()=>{editState.operations.pop();editMarkDirty();editRenderOperations();if(['calendar','manage'].includes(editState.view))editPreview({stageOnly:true});});
 function editFormRoutes(){return (editElement('operation').value==='import'?editState.source:editState.catalog)?.routes||[];}
 function editRenderForm(){
   editElement('source-dates').replaceChildren();
@@ -185,7 +186,7 @@ editElement('preview-dates').addEventListener('click',async()=>{try{
   editElement('source-dates').innerHTML=Object.entries(data.services).map(([sid,dates])=>{const requested=editSelectedDates(spec,dates);const actual=requested.filter(value=>dates.includes(value));return `<details><summary>${editEscape(sid)} · ${editCount(actual.length,'operating date')} · ${editCount(requested.length,'selected date')}</summary><p>${editEscape(actual.join(', ')||'No current operation on these dates')}</p>${source==='source'&&actual.length!==requested.length?'<p>Dates with no source operation will not be imported.</p>':''}</details>`;}).join('');
 }catch(error){editElement('status').textContent=error.message;}});
 
-editElement('stage').addEventListener('click',()=>{try{
+editElement('stage').addEventListener('click',async()=>{try{
   const type=editElement('operation').value;const operation={id:crypto.randomUUID(),type};const routes=[...editState.selected];
   if(type==='remove_routes'||type==='import')operation.route_ids=routes;
   if(['remove_routes','consolidate_routes','import'].includes(type)&&!routes.length)throw Error('Select exact route IDs first.');
@@ -210,29 +211,34 @@ editElement('stage').addEventListener('click',()=>{try{
   }
   if(type==='feed_dates'){operation.start=editElement('feed-start').value;operation.end=editElement('feed-end').value;operation.publisher={feed_publisher_name:editElement('publisher-name').value,feed_publisher_url:editElement('publisher-url').value,feed_lang:editElement('publisher-language').value};if(!operation.start||!operation.end)throw Error('Choose explicit feed start and end dates.');}
   if(type==='resolve_record'){operation.file=editElement('resolve-file').value.trim();operation.row_id=Number(editElement('resolve-row').value);operation.action=editElement('resolve-action').value;operation.fields=editElement('resolve-fields').value.trim()?JSON.parse(editElement('resolve-fields').value):{};if(!operation.file||operation.row_id<1)throw Error('Choose the flagged file and staging record ID.');}
-  editState.operations.push(operation);editState.originalDates=[];editMarkDirty();editRenderOperations();editElement('status').textContent='Operation staged. Preview all changes to see its effect.';editShow('stage');
+  editState.originalDates=[];editShow('stage');await editQuickStage(operation);
 }catch(error){editElement('status').textContent=error.message;}});
 
-async function editPreview(){
+async function editPreview({stageOnly=false}={}){
   if(editState.busy)return;
   const context=editRequest('Preparing the current staged changes');const operations=JSON.parse(JSON.stringify(editState.operations));
   const checkStaged=()=>{if(JSON.stringify(operations)!==JSON.stringify(editState.operations))throw new Error('The staged list changed during processing. Refresh the preview for the current changes.');};
   try{
     editBusy(true);editElement('status').textContent='Preparing the current staged changes…';
-    await editFetch('/'+context.workspace+'/preview',{operations,request_id:context.requestId});
+    await editFetch('/'+context.workspace+(stageOnly?'/stage':'/preview'),{operations,request_id:context.requestId});
     const data=await editPoll(context);checkStaged();await editCatalogs(context);checkStaged();
     editState.report=data.report;editState.dirty=false;editRenderReview();editRenderOperations();
-    editElement('dirty').textContent='Preview matches the current staged operations.';
+    editElement('dirty').textContent=data.report.staged?'Changes staged. Verification runs when creating the ZIP.':'Preview matches the current staged operations.';
     editElement('month').value||=editState.report.calendar.first_date.slice(0,7);
-    editElement('status').textContent=data.report.ready?'Preview verified. Review the changes before creating a ZIP.':'Resolve the listed issues. All operations remain staged.';
+    editElement('status').textContent=data.report.staged&&!data.report.errors.length?'Changes staged. Continue editing, or create the verified ZIP.':data.report.ready?'Preview verified. Review the changes before creating a ZIP.':'Resolve the listed issues. All operations remain staged.';
     editBusy(false);if(editState.view==='calendar')await editLoadCalendar();if(editState.view==='manage')editRenderManage();
   }catch(error){if(error.cancelled)return;editElement('status').textContent=error.message;editState.dirty=true;editBusy(false);}
 }
 editElement('preview').addEventListener('click',editPreview);
 function editRenderReview(){
   const report=editState.report;if(!report)return;
-  editElement('review').innerHTML=`<div class="${report.ready?'editor-success':'editor-error'}"><strong>${report.ready?(report.limitations.length?'Preview checked · review coverage notes':'Preview verified'):'Needs resolution'}</strong><p>${report.files.length} changed files · ${report.content_verification.changed_rows_verified} changed rows verified</p></div><p>${editEscape(Object.entries(report.record_actions||{}).map(([action,count])=>count+' '+action).join(' · '))}</p>${report.errors.map(error=>`<div class="editor-error"><strong>${editEscape(error.message)}</strong>${error.operation?'<p>Operation '+editEscape(editOperationLabel(error.operation))+'</p>':''}<details><summary>Conflicting records / details</summary><pre>${editEscape(JSON.stringify(error.details||{},null,2))}</pre></details></div>`).join('')}<div class="table-wrap"><table><thead><tr><th>File</th><th>Rows before → after</th><th>Added</th><th>Removed</th><th>Field updates</th></tr></thead><tbody>${report.files.map(file=>`<tr><td>${editEscape(file.file)}</td><td>${file.before_rows} → ${file.after_rows}</td><td>${file.added}</td><td>${file.removed}</td><td>${file.updated}</td></tr>`).join('')}</tbody></table></div><details><summary>Calendar impact and routes losing service</summary><pre>${editEscape(JSON.stringify(report.calendar.changed_dates,null,2))}</pre></details><details><summary>Preview checks before / after</summary><p>These checks protect the staged edit. The generated ZIP receives a separate full validation log using the selected validation settings.</p><p>Before: ${editEscape(JSON.stringify(report.validation.before_counts))}</p><p>After: ${editEscape(JSON.stringify(report.validation.after_counts))}</p><pre>${editEscape(JSON.stringify(report.validation.introduced,null,2))}</pre><p>Existing findings are retained separately from introduced findings.</p></details><details><summary>Dependency checks</summary><pre>${editEscape(JSON.stringify(report.dependencies,null,2))}</pre></details><details><summary>Import and operation report (${report.notices.length})</summary><pre>${editEscape(JSON.stringify(report.notices,null,2))}</pre></details><details><summary>Content and ZIP permission verification</summary><p>Stored files: ${editEscape(report.archive_verification.stored_permissions)}</p><p>Extraction: ${editEscape(report.archive_verification.extraction.status)}</p><pre>${editEscape(JSON.stringify(report.archive_verification,null,2))}</pre></details>${report.limitations.length?`<details open><summary>Files with limited relationship coverage</summary>${report.limitations.map(item=>`<p><strong>${editEscape(item.file)}</strong> · ${editEscape(item.message)}</p>`).join('')}</details>`:''}<div class="actions"><a href="/api/editors/${editState.id}/report.json" data-editor-report-download download>Download complete change report</a><a href="/api/editors/${editState.id}/crosswalk.csv" data-editor-report-download download>Download ID crosswalk</a></div>`;
   const selected=editElement('change-file').value;editElement('change-file').innerHTML='<option value="">All changed files</option>'+report.files.map(file=>`<option>${editEscape(file.file)}</option>`).join('');editElement('change-file').value=selected;
+  if(report.staged){
+    editElement('review').innerHTML=`<p><strong>Changes staged · not yet verified</strong></p><p>Continue editing, or choose Create verified ZIP to run the complete reference, content, validation and archive checks.</p>${report.errors.map(error=>`<div class="editor-error"><strong>${editEscape(error.message)}</strong><pre>${editEscape(JSON.stringify(error.details||{},null,2))}</pre></div>`).join('')}<div class="table-wrap"><table><thead><tr><th>File</th><th>Rows before → after</th><th>Added</th><th>Removed</th><th>Field updates</th></tr></thead><tbody>${report.files.map(file=>`<tr><td>${editEscape(file.file)}</td><td>${file.before_rows} → ${file.after_rows}</td><td>${file.added}</td><td>${file.removed}</td><td>${file.updated}</td></tr>`).join('')}</tbody></table></div><details><summary>Calendar impact</summary><pre>${editEscape(JSON.stringify(report.calendar.changed_dates,null,2))}</pre></details>`;
+    editElement('output-status').textContent=report.errors[0]?.message||'Create verified ZIP will check and validate all staged changes before offering the download.';
+    if(typeof editValidateOutputName==='function')editValidateOutputName();return;
+  }
+  editElement('review').innerHTML=`<div class="${report.ready?'editor-success':'editor-error'}"><strong>${report.ready?(report.limitations.length?'Preview checked · review coverage notes':'Preview verified'):'Needs resolution'}</strong><p>${report.files.length} changed files · ${report.content_verification.changed_rows_verified} changed rows verified</p></div><p>${editEscape(Object.entries(report.record_actions||{}).map(([action,count])=>count+' '+action).join(' · '))}</p>${report.errors.map(error=>`<div class="editor-error"><strong>${editEscape(error.message)}</strong>${error.operation?'<p>Operation '+editEscape(editOperationLabel(error.operation))+'</p>':''}<details><summary>Conflicting records / details</summary><pre>${editEscape(JSON.stringify(error.details||{},null,2))}</pre></details></div>`).join('')}<div class="table-wrap"><table><thead><tr><th>File</th><th>Rows before → after</th><th>Added</th><th>Removed</th><th>Field updates</th></tr></thead><tbody>${report.files.map(file=>`<tr><td>${editEscape(file.file)}</td><td>${file.before_rows} → ${file.after_rows}</td><td>${file.added}</td><td>${file.removed}</td><td>${file.updated}</td></tr>`).join('')}</tbody></table></div><details><summary>Calendar impact and routes losing service</summary><pre>${editEscape(JSON.stringify(report.calendar.changed_dates,null,2))}</pre></details><details><summary>Preview checks before / after</summary><p>These checks protect the staged edit. The generated ZIP receives a separate full validation log using the selected validation settings.</p><p>Before: ${editEscape(JSON.stringify(report.validation.before_counts))}</p><p>After: ${editEscape(JSON.stringify(report.validation.after_counts))}</p><pre>${editEscape(JSON.stringify(report.validation.introduced,null,2))}</pre><p>Existing findings are retained separately from introduced findings.</p></details><details><summary>Dependency checks</summary><pre>${editEscape(JSON.stringify(report.dependencies,null,2))}</pre></details><details><summary>Import and operation report (${report.notices.length})</summary><pre>${editEscape(JSON.stringify(report.notices,null,2))}</pre></details><details><summary>Content and ZIP permission verification</summary><p>Stored files: ${editEscape(report.archive_verification.stored_permissions)}</p><p>Extraction: ${editEscape(report.archive_verification.extraction.status)}</p><pre>${editEscape(JSON.stringify(report.archive_verification,null,2))}</pre></details>${report.limitations.length?`<details open><summary>Files with limited relationship coverage</summary>${report.limitations.map(item=>`<p><strong>${editEscape(item.file)}</strong> · ${editEscape(item.message)}</p>`).join('')}</details>`:''}<div class="actions"><a href="/api/editors/${editState.id}/report.json" data-editor-report-download download>Download complete change report</a><a href="/api/editors/${editState.id}/crosswalk.csv" data-editor-report-download download>Download ID crosswalk</a></div>`;
   editElement('output-status').textContent=report.ready?'Content, registered references and archive permissions verified.':report.errors[0]?.message||'Resolve the preview issues.';
 }
 async function editLoadChanges(){if(!editState.id||editState.busy)return;try{

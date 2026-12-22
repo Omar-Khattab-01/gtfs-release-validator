@@ -75,6 +75,29 @@ class EditedValidationTests(unittest.TestCase):
         table=next(table for table in log['audit']['validations']['final']['agency']['files'] if table['file']=='routes.txt')
         return [item['message'] for level in ('errors','warnings') for item in table[level] if 'route_color' in item['message'] or 'route_text_color' in item['message']]
 
+    def test_quick_stage_then_generate_runs_full_checks_and_refreshes_report_and_log(self):
+        ident=self.open();before=self.path.read_bytes();operation={'id':'remove-a','type':'remove_routes','route_ids':['rA']}
+        self.request(f'/api/editors/{ident}/stage',{'operations':[operation]});staged=self.wait('/api/editors/'+ident)['report']
+        self.assertTrue(staged['staged']);self.assertFalse(staged['ready'])
+        self.assertTrue(self.request(f'/api/editors/{ident}/report.json')['summary']['staged'])
+        artifact=self.generate(ident,staged,filename='From staged edits')
+        report=self.request('/api/editors/'+ident)['report'];self.assertTrue(report['ready']);self.assertFalse(report['staged'])
+        self.assertEqual(report,self.request(f'/api/editors/{ident}/generation')['report'])
+        self.assertEqual(report['output_sha256'],artifact['sha256'])
+        self.assertFalse(self.request(f'/api/editors/{ident}/report.json')['summary']['staged'])
+        messages=self.color_messages(self.log(ident,artifact));self.assertTrue(any('rB' in message for message in messages));self.assertFalse(any('rA' in message for message in messages))
+        self.assertEqual(before,self.path.read_bytes())
+
+    def test_generation_blocks_deferred_reference_errors_and_keeps_staged_records(self):
+        ident=self.open();operation={'id':'bad-reference','type':'resolve_record','file':'trips.txt','row_id':1,'action':'update','fields':{'route_id':'missing-route'}}
+        self.request(f'/api/editors/{ident}/stage',{'operations':[operation]});staged=self.wait('/api/editors/'+ident)['report']
+        self.assertTrue(staged['staged']);self.assertFalse(staged['errors'])
+        self.request(f'/api/editors/{ident}/generate',{'revision':staged['revision'],'filename':'Should not exist.zip'})
+        failed=self.wait(f'/api/editors/{ident}/generation');self.assertEqual('failed',failed['status']);self.assertFalse(failed['report']['ready'])
+        self.assertIn('unresolved references',str(failed['report']['errors']))
+        self.assertIsNone(self.request('/api/editors/'+ident)['artifact'])
+        self.assertEqual([operation],TASKS[ident].workspace.operations)
+
     def test_hastus_source_messages_are_reassessed_without_changing_the_raw_log_or_original_audit(self):
         raw_log=('Error: Route 7 is missing its main and secondary colour values.\n'
                  'Error: Route 8 is missing its main and secondary colour values.\n'

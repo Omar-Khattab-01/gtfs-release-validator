@@ -172,10 +172,9 @@ def consolidate(store,operation,notices):
         if target not in mapping.values() or choice not in {target,*[old for old,new in mapping.items() if new==target]}:raise EditConflict('Attribute choice must be one of the routes in this consolidation')
         selected=next(store.select('routes.txt','route_id',[choice]));retained=next(store.select('routes.txt','route_id',[target]))
         store.update('routes.txt',retained,{**fields(selected),'route_id':target})
-    for name in list(store.meta):
-        for row in list(store.rows(name)) if name!='stop_times.txt' and name!='shapes.txt' else ():
-            updates={field:mapping[value] for field,ns,value in references(name,fields(row)) if ns=='route' and value in mapping}
-            if updates:store.update(name,row,updates)
+    for name,row in _reference_rows(store,{('route',value) for value in mapping}):
+        updates={field:mapping[value] for field,ns,value in references(name,fields(row)) if ns=='route' and value in mapping}
+        if updates:store.update(name,row,updates)
     for old,target in mapping.items():
         for row in list(store.select('routes.txt','route_id',[old])):store.delete('routes.txt',row)
         store.crosswalk('route',old,target,'consolidated')

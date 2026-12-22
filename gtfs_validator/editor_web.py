@@ -50,7 +50,7 @@ def worker(task,action):
     try:
         action()
         with task.lock:
-            task.status='ready';task.progress='Workspace ready' if task.action=='open' else 'Preview ready'
+            task.status='ready';task.progress='Workspace ready' if task.action=='open' else 'Changes staged; verification pending' if task.action=='stage' else 'Preview ready'
             task.percent=100;task.error=None;task.elapsed_seconds=round(time.monotonic()-task.started_at,1)
     except Exception as exc:
         with task.lock:
@@ -61,6 +61,14 @@ def worker(task,action):
 def generate_worker(task,revision,filename):
     previous=task.workspace.artifact
     try:
+        if task.workspace.report and task.workspace.report.get('staged'):
+            if revision!=task.workspace.revision:raise EditConflict('The staged changes have changed. Review the current edit list.')
+            callback=task.workspace.progress_callback
+            try:
+                task.workspace.progress_callback=lambda message,percent:task.generation_update(message)
+                report=task.workspace.preview(task.workspace.operations)
+            finally:task.workspace.progress_callback=callback
+            if not report['ready']:raise EditConflict('The staged changes need resolution. Open Review & download for the conflicting records.',findings=report['errors'])
         artifact=task.workspace.generate(revision,filename,progress=task.generation_update)
         with task.lock:task.workspace.artifact=previous
         task.generation_update('Validating the edited export with the main validator')
@@ -68,11 +76,11 @@ def generate_worker(task,revision,filename):
         artifact={**artifact,'validation':validation}
         with task.lock:
             task.workspace.artifact=artifact;task.validation_log=log
-            task.generation.update(status='complete',stage='Edited export ready' if validation['status']=='complete' else 'ZIP ready; validation incomplete',artifact=artifact,error=None)
+            task.generation.update(status='complete',stage='Edited export ready' if validation['status']=='complete' else 'ZIP ready; validation incomplete',artifact=artifact,error=None,report=task.workspace.report)
     except Exception as exc:
         with task.lock:
             task.workspace.artifact=previous
-            task.generation.update(status='failed',stage='ZIP creation failed',error={'message':str(exc),'details':getattr(exc,'details',{})})
+            task.generation.update(status='failed',stage='ZIP creation failed',error={'message':str(exc),'details':getattr(exc,'details',{})},report=task.workspace.report)
 
 
 def get(handler,path,query):
@@ -171,13 +179,14 @@ def post(handler,path,payload):
             if task.workspace:task.workspace.folder.cleanup()
             handler._json(200,{'closed':True});return
         if not task.workspace:raise EditConflict('Open a valid editing workspace first')
-        if parts[3]=='preview':
+        if parts[3] in {'preview','stage'}:
             task.generation={'status':'idle'};task.generation_request=None
             task.validation_log=''
             operations=payload.get('operations',[])
             task.status='running';task.error=None;task.percent=None;task.progress='Preparing the current staged changes'
-            task.request_id=request_id;task.action='preview';task.started_at=time.monotonic();task.elapsed_seconds=0
-            threading.Thread(target=worker,args=(task,lambda:task.workspace.preview(operations)),daemon=True).start()
+            task.request_id=request_id;task.action=parts[3];task.started_at=time.monotonic();task.elapsed_seconds=0
+            verify=parts[3]=='preview'
+            threading.Thread(target=worker,args=(task,lambda:task.workspace.preview(operations,**({} if verify else {'verify':False}))),daemon=True).start()
             handler._json(202,{'id':task.id,'request_id':task.request_id});return
         if parts[3]=='generate':
             revision,filename=payload.get('revision'),payload.get('filename','')

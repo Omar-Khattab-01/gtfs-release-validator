@@ -236,3 +236,47 @@ test('A failed full validator never appears clean while the verified ZIP remains
   assert.match(node('editor-output-validation').innerHTML,/Agency validator unavailable/);assert.match(node('editor-output-validation').innerHTML,/VALIDATION INCOMPLETE/);
   assert.match(node('editor-output-validation').innerHTML,/<td>failed<\/td><td>—<\/td>/);assert.match(node('editor-downloads').innerHTML,/Download edited.zip/);
 });
+
+test('Friendly edits stage quickly without requesting ZIP verification and remain labelled unverified',async()=>{
+  const {context,node}=setup();const requests=[];
+  context.editFetch=async(endpoint,payload)=>{requests.push(endpoint);return{};};
+  context.editPoll=async()=>({report:{revision:'stage-rev',staged:true,ready:false,errors:[],files:[],calendar:{first_date:'2026-10-01',changed_dates:[]}}});
+  context.editCatalogs=async()=>{};context.editRenderManage=()=>{};
+  vm.runInContext("editState.id='workspace';editState.view='manage';editState.operations=[{id:'remove',type:'remove_routes',route_ids:['r19']}]",context);
+  await vm.runInContext('editPreview({stageOnly:true})',context);
+  assert.deepEqual(requests,['/workspace/stage']);assert.equal(false,node('editor-generate').disabled);
+  assert.match(node('editor-review').innerHTML,/not yet verified/);assert.doesNotMatch(node('editor-review').innerHTML,/Preview verified/);
+  assert.match(node('editor-status').textContent,/Changes staged/);assert.equal(false,vm.runInContext('editState.dirty',context));
+});
+
+test('Creating a ZIP from staged changes refreshes the verified report returned by generation',async()=>{
+  const {context,node}=setup();const checked={revision:'current',ready:true,staged:false,errors:[]};const requests=[];
+  context.editRenderReview=()=>{};
+  context.editFetch=async(endpoint)=>{requests.push(endpoint);return endpoint.endsWith('/generate')?{}:{status:'complete',revision:'current',report:checked,artifact:{revision:'current',filename:'Corrected.zip',path:'/tmp/Corrected.zip'}};};
+  vm.runInContext("editState.id='workspace';editState.report={revision:'current',ready:false,staged:true,errors:[]};editState.operations=[{id:'remove'}];editState.dirty=false",context);
+  await vm.runInContext('editGenerate()',context);
+  assert.deepEqual(requests,['/workspace/generate','/workspace/generation']);assert.equal(true,vm.runInContext('editState.report.ready',context));
+  assert.match(node('editor-generation-result').innerHTML,/ZIP created and verified/);assert.match(node('editor-downloads').innerHTML,/Corrected.zip/);
+});
+
+test('Deferred validation failure replaces the pending report and blocks another unresolved generation',async()=>{
+  const {context,node}=setup();context.editRenderReview=()=>{};
+  context.editFetch=async(endpoint)=>endpoint.endsWith('/generate')?{}:{status:'failed',revision:'current',report:{revision:'current',ready:false,staged:false,errors:[{message:'Unresolved reference'}]},error:{message:'Resolve the staged reference'}};
+  vm.runInContext("editState.id='workspace';editState.report={revision:'current',ready:false,staged:true,errors:[]};editState.operations=[{id:'remove'}];editState.dirty=false",context);
+  await vm.runInContext('editGenerate()',context);
+  assert.equal(true,node('editor-generate').disabled);assert.match(node('editor-generation-result').innerHTML,/Resolve the staged reference/);
+  assert.equal(1,vm.runInContext('editState.operations.length',context));assert.equal('',node('editor-downloads').innerHTML);
+});
+
+test('Advanced consolidation also uses quick staging and exposes changed-file filters before ZIP creation',async()=>{
+  const {context,node}=setup();const requests=[];
+  context.editFetch=async(endpoint,payload)=>{requests.push(endpoint);return{};};
+  context.editPoll=async()=>({report:{revision:'consolidated',staged:true,ready:false,errors:[],files:[{file:'trips.txt',before_rows:2,after_rows:2,added:0,removed:0,updated:1}],calendar:{first_date:'2026-10-01',changed_dates:[]}}});
+  context.editCatalogs=async()=>{};
+  vm.runInContext("editState.id='workspace';editState.selected=new Set(['duplicate']);editState.consolidation={duplicate:'retained'};editState.attributes={duplicate:'target'}",context);
+  node('editor-operation').value='consolidate_routes';
+  await node('editor-stage').events.click();
+  assert.deepEqual(requests,['/workspace/stage']);assert.equal(false,node('editor-generate').disabled);
+  assert.equal('retained',vm.runInContext('editState.operations[0].mapping.duplicate',context));
+  assert.match(node('editor-change-file').innerHTML,/trips.txt/);assert.match(node('editor-review').innerHTML,/not yet verified/);
+});
