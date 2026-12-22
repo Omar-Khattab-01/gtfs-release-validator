@@ -1,5 +1,5 @@
 const editElement=id=>document.getElementById('editor-'+id);
-const editState={id:'',operations:[],report:null,catalog:null,source:null,selected:new Set(),routeChoices:{},consolidation:{},attributes:{},calendarDates:new Set(),busy:false,dirty:true,exceptionOffset:0,changeOffset:0,calendar:null,originalDates:[]};
+const editState={id:'',operations:[],report:null,catalog:null,source:null,selected:new Set(),routeChoices:{},consolidation:{},attributes:{},calendarDates:new Set(),busy:false,dirty:true,exceptionOffset:0,changeOffset:0,calendar:null,originalDates:[],pollSerial:0,calendarRequest:0};
 const editNames={remove_services:'Remove service IDs from export',calendar:'Change service dates',remove_routes:'Remove routes',consolidate_routes:'Consolidate route IDs',import:'Import selected service',feed_dates:'Adjust declared feed dates',resolve_record:'Resolve a record'};
 const editEscape=escapeHtml;
 const editList=value=>String(value||'').split(/[\s,;]+/).filter(Boolean);
@@ -29,23 +29,40 @@ function editBusy(busy){
   if(typeof editFriendlyBusy==='function')editFriendlyBusy(busy);
   if(typeof editOutputBusy==='function')editOutputBusy(busy);
 }
-async function editPoll(){
+function editProgress(data){
+  const elapsed=Math.max(0,Math.floor(Number(data.elapsed_seconds)||0));
+  for(const [text,bar,clock] of [['progress-text','progress-bar','progress-time'],['day-progress-text','day-progress-bar','day-progress-time']]){
+    editElement(text).textContent=data.progress||'Preparing the current request…';
+    editElement(clock).textContent=`${Math.floor(elapsed/60)}:${String(elapsed%60).padStart(2,'0')} elapsed`;
+    const value=data.percent;const measured=typeof value==='number'&&Number.isFinite(value);
+    editElement(bar).classList.toggle('editor-indeterminate',!measured);
+    if(measured){const percent=Math.min(100,Math.max(0,value));editElement(bar).style.width=percent+'%';editElement(bar).setAttribute('aria-valuenow',percent);}
+    else{editElement(bar).style.width='';editElement(bar).removeAttribute('aria-valuenow');}
+  }
+}
+function editRequest(message){
+  const context={workspace:editState.id,serial:++editState.pollSerial,requestId:crypto.randomUUID()};
+  editProgress({progress:message,percent:null,elapsed_seconds:0});return context;
+}
+function editCheckRequest(context,data){
+  if(context&&(context.serial!==editState.pollSerial||(context.workspace&&context.workspace!==editState.id))){const error=new Error('Editing request replaced');error.cancelled=true;throw error;}
+  if(context?.requestId&&data?.request_id&&data.request_id!==context.requestId)throw new Error('The workspace is processing a different request. Your changes are staged; refresh the preview.');
+}
+async function editPoll(context={workspace:editState.id,serial:editState.pollSerial}){
   for(;;){
-    const data=await editFetch('/'+editState.id);
-    editElement('progress-text').textContent=data.progress;
-    editElement('progress-bar').style.width=data.percent+'%';editElement('progress-bar').setAttribute('aria-valuenow',data.percent);
-    editElement('day-progress-text').textContent=data.progress;editElement('day-progress-bar').style.width=data.percent+'%';editElement('day-progress-bar').setAttribute('aria-valuenow',data.percent);
+    editCheckRequest(context);
+    const data=await editFetch('/'+context.workspace+'?summary=1');editCheckRequest(context,data);editProgress(data);
     if(data.status!=='running'){
       if(data.error)throw new Error(data.error.message);
-      return data;
+      const complete=await editFetch('/'+context.workspace);editCheckRequest(context,complete);return complete;
     }
     await new Promise(resolve=>setTimeout(resolve,650));
   }
 }
-async function editCatalogs(){
-  editState.catalog=await editFetch(`/${editState.id}/catalog`);
-  if(editState.sourcePath)editState.source=await editFetch(`/${editState.id}/catalog?source=source`);
-  else editState.source=null;
+async function editCatalogs(context){
+  const workspace=editState.id;const catalog=await editFetch(`/${workspace}/catalog`);editCheckRequest(context);
+  const source=editState.sourcePath?await editFetch(`/${workspace}/catalog?source=source`):null;editCheckRequest(context);
+  editState.catalog=catalog;editState.source=source;
   const selected=editElement('calendar-route').value;
   editElement('calendar-route').innerHTML='<option value="">All routes</option>'+editState.catalog.routes.map(route=>`<option value="${editEscape(route.route_id)}">${editRouteLabel(route)}</option>`).join('');
   editElement('calendar-route').value=editState.catalog.routes.some(route=>route.route_id===selected)?selected:'';
@@ -53,16 +70,21 @@ async function editCatalogs(){
 }
 function editRouteLabel(route){return editEscape(`${route.route_short_name||'—'} · ${route.route_long_name||''} [${route.route_id}]`);}
 editElement('load').addEventListener('click',async()=>{
+  if(editState.busy)return;
   if(editState.id&&editState.operations.length){editElement('status').textContent='Your staged work is still open. Download its report and close this workspace before opening different exports.';return;}
+  const context=editRequest('Opening the selected exports');context.workspace='';
   try{
     editBusy(true);editElement('status').textContent='Opening exports…';
     if(editState.id){await editFetch('/'+editState.id+'/close',{});editState.id='';}
-    const result=await editFetch('',{destination_path:editElement('destination').value,source_path:editElement('source').value,validation_options:typeof editValidationOptions==='function'?editValidationOptions():{},original_run_id:typeof currentRunId==='string'?currentRunId:''});
+    const result=await editFetch('',{destination_path:editElement('destination').value,source_path:editElement('source').value,validation_options:typeof editValidationOptions==='function'?editValidationOptions():{},original_run_id:typeof currentRunId==='string'?currentRunId:'',request_id:context.requestId});editCheckRequest(context);
     editState.id=result.id;editState.sourcePath=editElement('source').value;editState.operations=[];editState.report=null;editState.selected.clear();editState.routeChoices={};editState.dirty=true;editState.calendarDates.clear();editState.focusDates=[];editState.manageSelected=new Set();editElement('month').value='';
-    await editPoll();if(typeof editResetOutput==='function')editResetOutput();await editCatalogs();editElement('body').classList.remove('hidden');editRenderOperations();
-    editElement('status').textContent='Workspace opened. Choose an operation and exact route IDs.';editElement('downloads').replaceChildren();
-    await editPreview();editShow('calendar');
-  }catch(error){editElement('status').textContent=error.message;editBusy(false);}
+    context.workspace=result.id;await editPoll(context);if(typeof editResetOutput==='function')editResetOutput();await editCatalogs(context);editElement('body').classList.remove('hidden');editRenderOperations();
+    const first=editState.catalog.services.map(service=>service.first_date).filter(Boolean).sort()[0];editElement('month').value=first?.slice(0,7)||'';
+    editElement('status').textContent='Workspace ready. Choose a day or route to edit.';editElement('downloads').replaceChildren();
+    editElement('dirty').textContent='Choose an edit, or refresh the preview to prepare an unchanged export.';
+    editElement('output-status').textContent='Apply an edit or refresh the preview before creating the ZIP.';
+    editBusy(false);editShow('calendar');
+  }catch(error){if(error.cancelled)return;editElement('status').textContent=error.message;editBusy(false);}
 });
 editElement('close').addEventListener('click',async()=>{try{await editFetch('/'+editState.id+'/close',{});editState.id='';editState.operations=[];editState.report=null;editElement('body').classList.add('hidden');if(typeof editResetOutput==='function')editResetOutput();editElement('status').textContent='Editing workspace closed.';editElement('file-panel').classList.remove('hidden');editElement('export-summary').classList.add('hidden');editBusy(false);}catch(error){editElement('status').textContent=error.message;}});
 document.querySelectorAll('[data-editor-browse]').forEach(button=>button.addEventListener('click',async()=>{
@@ -192,7 +214,19 @@ editElement('stage').addEventListener('click',()=>{try{
 }catch(error){editElement('status').textContent=error.message;}});
 
 async function editPreview(){
-  try{editBusy(true);editElement('status').textContent='Preparing the staged preview…';await editFetch('/'+editState.id+'/preview',{operations:editState.operations});const data=await editPoll();editState.report=data.report;editState.dirty=false;await editCatalogs();editRenderReview();editRenderOperations();editElement('dirty').textContent='Preview matches the current staged operations.';editElement('month').value||=editState.report.calendar.first_date.slice(0,7);editElement('status').textContent=data.report.ready?'Preview verified. Review the changes before creating a ZIP.':'Resolve the listed issues. All operations remain staged.';editBusy(false);if(editState.view==='calendar')await editLoadCalendar();if(editState.view==='manage')editRenderManage();}catch(error){editElement('status').textContent=error.message;editState.dirty=true;editBusy(false);}
+  if(editState.busy)return;
+  const context=editRequest('Preparing the current staged changes');const operations=JSON.parse(JSON.stringify(editState.operations));
+  const checkStaged=()=>{if(JSON.stringify(operations)!==JSON.stringify(editState.operations))throw new Error('The staged list changed during processing. Refresh the preview for the current changes.');};
+  try{
+    editBusy(true);editElement('status').textContent='Preparing the current staged changes…';
+    await editFetch('/'+context.workspace+'/preview',{operations,request_id:context.requestId});
+    const data=await editPoll(context);checkStaged();await editCatalogs(context);checkStaged();
+    editState.report=data.report;editState.dirty=false;editRenderReview();editRenderOperations();
+    editElement('dirty').textContent='Preview matches the current staged operations.';
+    editElement('month').value||=editState.report.calendar.first_date.slice(0,7);
+    editElement('status').textContent=data.report.ready?'Preview verified. Review the changes before creating a ZIP.':'Resolve the listed issues. All operations remain staged.';
+    editBusy(false);if(editState.view==='calendar')await editLoadCalendar();if(editState.view==='manage')editRenderManage();
+  }catch(error){if(error.cancelled)return;editElement('status').textContent=error.message;editState.dirty=true;editBusy(false);}
 }
 editElement('preview').addEventListener('click',editPreview);
 function editRenderReview(){

@@ -4,7 +4,7 @@ Launch the application normally with `start_windows.bat`. Choose **Edit GTFS exp
 
 ## Edit the calendar
 
-1. Open the export. **Calendar** opens first; each day shows its service IDs, route count and trip count.
+1. Open the export. **Calendar** opens first; each day shows its service IDs, route count and trip count. Opening prepares the workspace and original-feed checks. ZIP rebuilding starts after an edit or **Refresh preview**.
 2. Click a day to open its editing window. To edit several days, tick their date checkboxes and choose **Edit selected dates**.
 3. Use **Remove from this day** to turn off a service ID on that date. To use a different schedule, choose it from **Available service IDs** and click **Add to selected dates**. The picker includes every defined service ID in the export and can be searched by service ID, route number or name.
 4. The window updates automatically and shows original versus resulting trip counts. Removed services have an **Add back** button. **Use underlying calendar** deletes the dated exception, which can restore or remove service according to the weekly calendar.
@@ -20,6 +20,8 @@ Removing a service ID deletes its trips, calendars and registered dependent reco
 ## Review and save
 
 Use **Undo last change** to reverse the last action. **Change list** lets you remove, reorder or edit staged operations. **More tools** retains route consolidation, imports, date ranges and advanced conflict resolution.
+
+Progress shows the current file and row count while reading, the current change while applying edits, and elapsed time. Steps with no measurable percentage use a moving indicator. Status responses belong to the current request, so a delayed earlier response cannot overwrite it. Adding changes retains earlier verified work; editing, removing or reordering earlier changes rebuilds from the original. Every resulting preview still receives full reference, row/field, content, validation and ZIP permission checks.
 
 Choose **Review & download** to inspect file counts, expandable field changes, preview validation and the downloadable change report. **Create verified ZIP** also runs the main validator against the generated file. Failed operations remain in the change list; generation stays disabled until conflicts are resolved.
 

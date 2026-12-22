@@ -36,6 +36,62 @@ test('Staging a change disables generation and clears links from the previous pr
   assert.equal(true,vm.runInContext('editState.dirty',context));
 });
 
+test('Editor progress shows real step measurements or an indeterminate indicator with elapsed time',()=>{
+  const {context,node}=setup();
+  context.progress={progress:'Reading stop_times.txt: 5,000 rows',percent:42,elapsed_seconds:7.9};vm.runInContext('editProgress(progress)',context);
+  assert.equal('42%',node('editor-progress-bar').style.width);assert.equal('42',node('editor-progress-bar').attributes['aria-valuenow']);
+  assert.equal('0:07 elapsed',node('editor-progress-time').textContent);
+  context.progress={progress:'Checking references',percent:null,elapsed_seconds:63};vm.runInContext('editProgress(progress)',context);
+  assert.equal(undefined,node('editor-progress-bar').attributes['aria-valuenow']);assert.ok(node('editor-progress-bar').classList.contains('editor-indeterminate'));
+  assert.equal('1:03 elapsed',node('editor-day-progress-time').textContent);
+});
+
+test('A late status response cannot replace the progress for a newer editor request',async()=>{
+  const {context,node}=setup();let resolve;
+  context.fetch=()=>new Promise(done=>resolve=done);
+  vm.runInContext("editState.id='workspace';editState.pollSerial=1;editState.busy=true",context);
+  const pending=vm.runInContext("editPoll({workspace:'workspace',serial:1,requestId:'old-request'})",context);
+  vm.runInContext("editState.pollSerial=2;editProgress({progress:'Current change',percent:null})",context);
+  resolve({ok:true,json:async()=>({status:'ready',request_id:'old-request',progress:'Old operation',percent:100})});
+  await assert.rejects(pending,error=>error.cancelled===true);
+  assert.equal('Current change',node('editor-progress-text').textContent);assert.equal(true,vm.runInContext('editState.busy',context));
+});
+
+test('Late calendar responses and errors leave the current edit and month alone',async()=>{
+  for(const fail of [false,true]){
+    const {context,node}=setup();let resolve;
+    context.fetch=()=>new Promise(done=>resolve=done);
+    vm.runInContext("editState.id='workspace';editState.pollSerial=1",context);node('editor-month').value='2026-10';
+    const pending=vm.runInContext('editLoadCalendar()',context);
+    vm.runInContext('editState.pollSerial=2',context);node('editor-month').value='2026-11';node('editor-status').textContent='Current change';
+    resolve({ok:!fail,json:async()=>fail?{error:'Earlier operation'}:{month:'2026-10',before:[],after:[]}});await pending;
+    assert.equal('2026-11',node('editor-month').value);assert.equal('Current change',node('editor-status').textContent);
+  }
+});
+
+test('Opening the calendar does not rebuild an unchanged ZIP',async()=>{
+  const {context,node}=setup();const requests=[];
+  context.editFetch=async(endpoint,payload)=>{requests.push(endpoint);return {id:'new-workspace'};};
+  context.editPoll=async()=>({status:'ready'});
+  context.editCatalogs=async()=>vm.runInContext("editState.catalog={routes:[],services:[{first_date:'2027-01-04'}]}",context);
+  context.editShow=()=>{};
+  await node('editor-load').events.click();
+  assert.deepEqual(requests,['']);assert.equal('2027-01',node('editor-month').value);
+  assert.equal(null,vm.runInContext('editState.report',context));assert.equal(true,node('editor-generate').disabled);
+  assert.match(node('editor-status').textContent,/Workspace ready/);
+});
+
+test('Changes staged during a preview cannot be marked reviewed by the earlier result',async()=>{
+  const {context,node}=setup();let resolve;
+  context.editFetch=async()=>({});context.editPoll=()=>new Promise(done=>resolve=done);
+  vm.runInContext("editState.id='workspace';editState.operations=[{id:'one',type:'calendar'}]",context);
+  const pending=vm.runInContext('editPreview()',context);await new Promise(setImmediate);
+  vm.runInContext("editState.operations.push({id:'two',type:'calendar'})",context);
+  resolve({report:{ready:true}});await pending;
+  assert.equal(true,vm.runInContext('editState.dirty',context));assert.equal(2,vm.runInContext('editState.operations.length',context));
+  assert.equal(true,node('editor-generate').disabled);assert.match(node('editor-status').textContent,/staged list changed/);
+});
+
 test('Undo removes only the last staged operation and preserves the earlier work',()=>{
   const {context,node}=setup();
   vm.runInContext("editState.id='workspace';editState.operations=[{id:'first',type:'calendar'},{id:'second',type:'import'}]",context);

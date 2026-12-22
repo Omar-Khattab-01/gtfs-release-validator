@@ -1,5 +1,6 @@
 """Local editing workspace, immutable previews and verified output artifacts."""
 from collections import Counter,defaultdict
+import copy
 from datetime import date,timedelta
 import csv
 import hashlib
@@ -16,7 +17,7 @@ import threading
 import uuid
 import zipfile
 
-from .editor_schema import ENTITIES,KEYS,KNOWN,references
+from .editor_schema import ENTITIES,KEYS,KNOWN,REFS,references
 from .editor_store import Store,EditConflict,fields,quote,encode,sha256,load_archive,write_archive
 from .editor_ops import day,date_selection,services,catalog,effective,calendar_edit,consolidate,remove_routes,remove_services,feed_dates
 from .editor_import import Importer
@@ -35,10 +36,19 @@ def output_directory(workspace_id):
 
 def dependency_findings(store):
     ids={ns:store.ids(ns) for ns in ENTITIES};issues=[]
+    store.db.execute('CREATE TEMP TABLE IF NOT EXISTS _reference_ids (namespace TEXT,value TEXT,PRIMARY KEY(namespace,value)) WITHOUT ROWID')
+    store.db.execute('DELETE FROM _reference_ids')
+    store.db.executemany('INSERT INTO _reference_ids VALUES (?,?)',((ns,value) for ns,values in ids.items() for value in values))
     for name in store.meta:
-        for row in store.rows(name):
-            for col,ns,value in references(name,fields(row)):
-                if value not in ids[ns]:issues.append({'kind':'missing_reference','file':name,'row_id':row['_editor_n'],'field':col,'namespace':ns,'value':value})
+        if name=='translations.txt':
+            for row in store.rows(name):
+                for col,ns,value in references(name,fields(row)):
+                    if value not in ids[ns]:issues.append({'kind':'missing_reference','file':name,'row_id':row['_editor_n'],'field':col,'namespace':ns,'value':value})
+        else:
+            for col,ns in REFS.get(name,{}).items():
+                if col not in store.columns(name):continue
+                for row in store.db.execute(f'SELECT _editor_n,{quote(col)} AS value FROM {store.table(name)} AS data WHERE {quote(col)}<>\'\' AND NOT EXISTS (SELECT 1 FROM _reference_ids AS ids WHERE ids.namespace=? AND ids.value=data.{quote(col)}) ORDER BY _editor_n',(ns,)):
+                    issues.append({'kind':'missing_reference','file':name,'row_id':row['_editor_n'],'field':col,'namespace':ns,'value':row['value']})
         keys=[key for key in KEYS.get(name,()) if key in store.columns(name)]
         if keys:
             columns=','.join(map(quote,keys))
@@ -68,8 +78,10 @@ def validation_signatures(report,store):
         if item.get('file') in store.meta and isinstance(item.get('row'),int):positions[item['file']].add(item['row'])
     stable={}
     for name,needed in positions.items():
-        for number,row in enumerate(store.rows(name),2):
+        last=max(needed)
+        for number,row in enumerate(store.db.execute(f'SELECT _editor_n FROM {store.table(name)} ORDER BY _editor_n'),2):
             if number in needed:stable[(name,number)]=row['_editor_n']
+            if number>=last:break
     return Counter((item['rule_id'],item['severity'],item.get('file'),stable.get((item.get('file'),item.get('row')),item.get('key')),
                     item.get('observed'),item.get('expected')) for item in report['findings'])
 
@@ -98,23 +110,28 @@ def verify_rows(base,work):
                 if normalize(last)!=normalize(before):raise EditConflict('Operation change ledger is discontinuous',file=name,row_id=current)
             last=after
         if current is not None:check(current,first,last)
-        # Verify every unlogged row using ordered cursors and one sparse cursor
-        # over changed IDs. Memory use is independent of stop_times row count.
-        marked=iter(work.db.execute('SELECT DISTINCT row_id FROM _changes WHERE file=? ORDER BY row_id',(name,)))
-        mark=next(marked,None)
-        left=iter(base.rows(name));right=iter(work.rows(name));a=next(left,None);b=next(right,None)
-        while a is not None or b is not None:
-            number=min(row['_editor_n'] for row in (a,b) if row is not None)
-            while mark and mark[0]<number:mark=next(marked,None)
-            if not mark or mark[0]!=number:
-                if a is None or b is None or a['_editor_n']!=b['_editor_n'] or fields(a)!=fields(b):
-                    # Additional imported columns are blank for existing records.
-                    x=fields(a) if a and a['_editor_n']==number else None;y=fields(b) if b and b['_editor_n']==number else None
-                    normalize=lambda item:{key:value for key,value in (item or {}).items() if value!=''} if item is not None else None
-                    if normalize(x)!=normalize(y):raise EditConflict('Unrelated row changed outside the operation ledger',file=name,row_id=number)
-            if a is not None and a['_editor_n']==number:a=next(left,None)
-            if b is not None and b['_editor_n']==number:b=next(right,None)
-    return {'changed_rows_verified':verified,'unlogged_rows':'unchanged','method':'original rows and complete per-field operation ledger'}
+    # SQLite compares every unlogged row and field without allocating Python
+    # dictionaries for millions of unchanged stop-time and shape records.
+    work.db.commit()
+    work.db.execute('ATTACH DATABASE ? AS _editor_original',(str(base.path),))
+    try:
+        for name in set(base.meta)|set(work.meta):
+            columns=set(base.columns(name))|set(work.columns(name))
+            for left,right,left_alias,right_alias in ((base,work,'_editor_original','main'),(work,base,'main','_editor_original')):
+                if not left.exists(name):continue
+                unlogged='NOT EXISTS (SELECT 1 FROM main._changes AS changes WHERE changes.file=? AND changes.row_id=a._editor_n)'
+                if right.exists(name):
+                    differences=['b._editor_n IS NULL']
+                    for col in columns:
+                        a='a.'+quote(col) if col in left.columns(name) else "''"
+                        b='b.'+quote(col) if col in right.columns(name) else "''"
+                        differences.append(f'{a} IS NOT {b}')
+                    query=f'SELECT a._editor_n FROM {left_alias}.{left.table(name)} AS a LEFT JOIN {right_alias}.{right.table(name)} AS b ON a._editor_n=b._editor_n WHERE {unlogged} AND ('+' OR '.join(differences)+') LIMIT 1'
+                else:query=f'SELECT a._editor_n FROM {left_alias}.{left.table(name)} AS a WHERE {unlogged} LIMIT 1'
+                cursor=work.db.execute(query,(name,));bad=cursor.fetchone();cursor.close()
+                if bad:raise EditConflict('Unrelated row changed outside the operation ledger',file=name,row_id=bad[0])
+    finally:work.db.execute('DETACH DATABASE _editor_original')
+    return {'changed_rows_verified':verified,'unlogged_rows':'unchanged','method':'all original rows and fields compared with SQLite; complete per-field operation ledger'}
 
 
 def verify_archive(path,original,store):
@@ -180,12 +197,20 @@ class EditorWorkspace:
         self.id=uuid.uuid4().hex[:12];self.folder=tempfile.TemporaryDirectory(prefix='gtfs-editor-')
         self.root=Path(self.folder.name);self.lock=threading.RLock();self.progress_callback=progress
         self.operations=[];self.revision='';self.report=None;self.artifact=None
+        self._preview_state=None
         self.destination=load_archive(destination,self.root/'base.sqlite',progress=progress)
         self.source=load_archive(source,self.root/'source.sqlite',origin='imported',progress=progress) if source else None
+        self.progress('Checking the original GTFS',None)
         self.baseline_validation=validate_feed(destination,profile='source-inspection',max_findings=None).to_dict()
         base=Store(self.root/'base.sqlite')
-        try:self.baseline_dependencies=dependency_findings(base)
+        try:
+            self.progress('Checking original references and duplicate records',None)
+            self.baseline_dependencies=dependency_findings(base)
+            self.baseline_signatures=validation_signatures(self.baseline_validation,base)
+            active,_=services(base);days=set().union(*active.values())
+            self.first_date=min(days) if days else date.today().isoformat()
         finally:base.close()
+        self.progress('Preparing the editing workspace',None)
         shutil.copy2(self.root/'base.sqlite',self.root/'work.sqlite')
 
     def progress(self,message,percent):
@@ -197,18 +222,27 @@ class EditorWorkspace:
 
     def preview(self,operations):
         with self.lock:
-            self.progress('Checking unchanged input archives',2)
+            self.progress('Checking unchanged input archives',None)
             self.paths_unchanged()
             if not isinstance(operations,list) or len(operations)>100:raise EditConflict('Stage up to 100 operations')
             ids=[item.get('id') for item in operations if isinstance(item,dict)]
             if len(ids)!=len(operations) or not all(isinstance(value,str) and value for value in ids) or len(set(ids))!=len(ids):raise EditConflict('Each staged operation needs a unique ID')
+            reuse=(self.report is not None and self.report['ready'] and self._preview_state is not None
+                   and len(operations)>len(self.operations) and operations[:len(self.operations)]==self.operations)
+            retained=len(self.operations) if reuse else 0
             self.artifact=None
-            temporary=self.root/'next.sqlite';temporary.unlink(missing_ok=True);shutil.copy2(self.root/'base.sqlite',temporary)
+            if retained:self.progress(f'Keeping {retained} verified '+('change' if retained==1 else 'changes')+'; preparing the new changes',None)
+            temporary=self.root/'next.sqlite';temporary.unlink(missing_ok=True);shutil.copy2(self.root/('work.sqlite' if reuse else 'base.sqlite'),temporary)
             work=Store(temporary);base=Store(self.root/'base.sqlite');source=Store(self.root/'source.sqlite') if self.source else None
-            notices=[];errors=[];selected_dates=set();calendar_plans=[]
+            notices=copy.deepcopy(self.report['notices']) if reuse else []
+            errors=[];selected_dates=set(self._preview_state['selected_dates']) if reuse else set()
+            calendar_plans=copy.deepcopy(self._preview_state['calendar_plans']) if reuse else []
             try:
-                for position,operation in enumerate(operations):
-                    self.progress(f'Applying operation {position+1} of {len(operations)}',30+int(25*position/max(1,len(operations))))
+                for name,item in list(work.meta.items()):
+                    if item.get('omit'):work.save_meta(name,{key:value for key,value in item.items() if key!='omit'})
+                for position,operation in enumerate(operations[retained:],retained):
+                    label={'calendar':'Change service dates','remove_routes':'Remove routes','remove_services':'Remove service IDs','consolidate_routes':'Consolidate routes','import':'Import service','feed_dates':'Adjust feed dates','resolve_record':'Resolve a record'}.get(operation.get('type'),'Edit export')
+                    self.progress(f'Applying change {position+1} of {len(operations)}: {label}',None)
                     work.operation=operation['id'];work.db.execute('SAVEPOINT staged_operation')
                     snapshot=len(notices)
                     try:
@@ -260,7 +294,7 @@ class EditorWorkspace:
                         del notices[snapshot:]
                         errors.append({'operation':operation['id'],'message':str(exc),'details':getattr(exc,'details',{})})
                 work.operation='';work.db.commit()
-                self.progress('Checking references and field changes',60)
+                self.progress('Checking references and every unchanged row',None)
                 before_keys={issue_key(item):item.get('count',1) for item in self.baseline_dependencies}
                 references_after=dependency_findings(work)
                 introduced_refs=[item for item in references_after if item.get('count',1)>before_keys.get(issue_key(item),0)]
@@ -278,12 +312,12 @@ class EditorWorkspace:
                 for name in work.meta:
                     if name not in mandatory and base.count(name)>0 and work.count(name)==0 and work.db.execute('SELECT 1 FROM _changes WHERE file=? AND after IS NULL LIMIT 1',(name,)).fetchone():
                         item=dict(work.meta[name]);item['omit']=True;work.save_meta(name,item)
-                self.progress('Writing the staged ZIP',68);write_archive(work,self.destination['path'],candidate)
-                self.progress('Verifying ZIP contents and permissions',75)
+                self.progress('Writing the staged ZIP',None);write_archive(work,self.destination['path'],candidate)
+                self.progress('Verifying ZIP contents and permissions',None)
                 archive=verify_archive(candidate,self.destination['path'],work)
-                self.progress('Validating the corrected export',85)
+                self.progress('Validating the corrected export',None)
                 validation=validate_feed(candidate,profile='source-inspection',max_findings=None).to_dict()
-                previous=validation_signatures(self.baseline_validation,base);after=validation_signatures(validation,work)
+                previous=self.baseline_signatures;after=validation_signatures(validation,work)
                 new_counts=after-previous;new_findings=[]
                 for signature,count in new_counts.items():
                     new_findings.append({'rule_id':signature[0],'severity':signature[1],'file':signature[2],'stable_row_id':signature[3],'observed':signature[4],'expected':signature[5],'count':count})
@@ -309,7 +343,8 @@ class EditorWorkspace:
                                                        'routes_losing_service':sorted({route['route_id'] for route in left['routes']}-{route['route_id'] for route in right['routes']})})
                 self.paths_unchanged();work.db.commit()
                 revision=hashlib.sha256(encode({'operations':operations,'destination':self.destination['sha256'],'source':self.source['sha256'] if self.source else None}).encode()).hexdigest()[:20]
-                self.report={'revision':revision,'ready':not errors,'operations':operations,'errors':errors,'notices':notices,
+                report={'revision':revision,'ready':not errors,'operations':operations,'errors':errors,'notices':notices,
+                             'processing':{'retained_changes':retained,'applied_changes':len(operations)-retained},
                              'record_actions':dict(Counter(row[0] for row in work.db.execute("SELECT action FROM _crosswalk WHERE namespace<>'import_selection'"))),
                              'files':file_changes,'content_verification':ledger,'archive_verification':archive,
                              'dependencies':{'pre_existing':self.baseline_dependencies,'after':references_after,'introduced':introduced_refs},
@@ -317,11 +352,12 @@ class EditorWorkspace:
                              'limitations':self.destination['limitations']+(self.source['limitations'] if self.source else []),
                              'calendar':{'first_date':first,'last_date':last,'changed_dates':changed_days},
                              'inputs':{'destination':self.destination,'source':self.source},'output_sha256':sha256(candidate)}
-                self.operations=json.loads(json.dumps(operations));self.revision=revision
             finally:
                 work.close();base.close()
                 if source:source.close()
-            old=self.root/'work.sqlite';old.unlink(missing_ok=True);temporary.replace(old)
+            temporary.replace(self.root/'work.sqlite')
+            self.report=report;self.operations=copy.deepcopy(operations);self.revision=revision
+            self._preview_state={'selected_dates':selected_dates,'calendar_plans':calendar_plans}
             self.progress('Preview ready',100)
             return self.report
 

@@ -117,6 +117,7 @@ class Store:
 
 def load_archive(path,database,origin='destination',progress=None):
     path=Path(path).expanduser().resolve()
+    if progress:progress('Checking the original ZIP fingerprint',None)
     before=sha256(path);store=Store(database)
     metadata=[];limitations=[]
     try:
@@ -125,13 +126,17 @@ def load_archive(path,database,origin='destination',progress=None):
             if len(names)!=len(set(names)):raise EditConflict('ZIP contains duplicate member names')
             if any('/' in name or '\\' in name or name in {'.','..'} for name in names):raise EditConflict('Editing requires a root-level GTFS ZIP layout')
             if sum(item.file_size for item in infos)>12*1024**3:raise EditConflict('The export exceeds the 12 GiB editing limit')
-            if archive.testzip():raise EditConflict('Input ZIP integrity check failed')
             for position,info in enumerate(infos):
                 if info.flag_bits&1 or stat.S_ISLNK(info.external_attr>>16):raise EditConflict('Encrypted or symbolic-link ZIP members cannot be edited',file=info.filename)
                 name=info.filename
                 metadata.append({'name':name,'bytes':info.file_size})
-                if progress:progress('Reading '+name,5+int(20*position/max(1,len(infos))))
+                if progress:progress('Reading '+name,0)
                 if name not in KNOWN:
+                    # Reading to EOF verifies the member CRC, including unknown
+                    # files. Known tables get the same CRC check during parsing.
+                    with archive.open(info) as raw:
+                        while raw.read(1024*1024):
+                            if progress:progress('Checking '+name,100*raw.tell()/max(1,info.file_size))
                     limitations.append({'file':name,'message':'Unrecognized member retained byte-for-byte; its relationships cannot be certified or imported automatically.'})
                     continue
                 if name=='locations.geojson':
@@ -158,17 +163,27 @@ def load_archive(path,database,origin='destination',progress=None):
                             limitations.append({'file':name,'field':column,'message':'Unregistered ID-like column retained unchanged; its relationship semantics are not assumed.'})
                     cols=store.columns(name)
                     sql=f'INSERT INTO {store.table(name)} (_editor_origin,_editor_line,'+','.join(map(quote,cols))+') VALUES ('+','.join('?' for _ in range(len(cols)+2))+')'
-                    batch=[]
+                    batch=[];inserted=0
                     for line,values in enumerate(reader,2):
                         if not values:continue
                         if len(values)!=len(cols):raise EditConflict('CSV row has a different field count from its header',file=name,row=line)
                         batch.append([origin,line,*values])
-                        if len(batch)>=5000:store.db.executemany(sql,batch);batch=[]
-                    if batch:store.db.executemany(sql,batch)
+                        if len(batch)>=5000:
+                            store.db.executemany(sql,batch);inserted+=len(batch);batch=[]
+                            if progress:progress(f'Reading {name}: {inserted:,} rows',min(99,100*raw.tell()/max(1,info.file_size)))
+                    if batch:store.db.executemany(sql,batch);inserted+=len(batch)
+                    if progress:progress(f'Read {name}: {inserted:,} rows',100)
+                keys=[col for col in KEYS.get(name,()) if col in columns]
+                if len(keys)>1:
+                    if progress:progress('Indexing '+name+' for duplicate and record checks',None)
+                    store.db.execute(f'CREATE INDEX {quote(store.meta[name]["table"]+"_key")} ON {store.table(name)} ('+','.join(map(quote,keys))+')')
                 for col in columns:
                     if col.endswith('_id') or col in {'parent_station','record_id','table_name'}:
+                        if len(keys)>1 and col==keys[0]:continue
+                        if progress:progress(f'Indexing {name}: {col}',None)
                         store.db.execute(f'CREATE INDEX {quote(store.meta[name]["table"]+"_"+str(columns.index(col)))} ON {store.table(name)} ({quote(col)})')
         store.db.commit()
+        if progress:progress('Confirming that the original ZIP is unchanged',None)
         if sha256(path)!=before:raise EditConflict('Input changed while opening the editor')
         return {'path':str(path),'sha256':before,'members':metadata,'limitations':limitations}
     finally:store.close()

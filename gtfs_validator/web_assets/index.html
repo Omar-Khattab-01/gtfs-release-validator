@@ -22,7 +22,7 @@
       </div>
       <div id="editor-export-summary" class="panel editor-export-summary hidden"><div id="editor-export-name"></div><button type="button" class="button secondary" id="editor-change-files">Change files</button></div>
       <p id="editor-status" role="status" aria-live="polite"></p>
-      <div id="editor-progress" class="panel hidden"><p id="editor-progress-text"></p><div class="progress-track"><div id="editor-progress-bar" role="progressbar" aria-label="Editing progress" aria-valuemin="0" aria-valuemax="100"></div></div></div>
+      <div id="editor-progress" class="panel hidden"><p id="editor-progress-text" role="status"></p><small id="editor-progress-time"></small><div class="progress-track"><div id="editor-progress-bar" role="progressbar" aria-label="Current editing step" aria-valuemin="0" aria-valuemax="100"></div></div></div>
       <div id="editor-body" class="hidden">
         <nav class="inspection-nav" aria-label="Editing views"><button type="button" data-editor-view="calendar" class="button secondary active">Calendar</button><button type="button" data-editor-view="manage" class="button secondary">Routes &amp; service IDs</button><button type="button" data-editor-view="exceptions" class="button secondary">Dated exceptions</button><button type="button" data-editor-view="stage" class="button secondary">More tools</button><button type="button" data-editor-view="review" class="button secondary">Review &amp; download</button></nav>
         <div class="editor-workbar"><div><strong id="editor-change-count">No changes yet</strong><p id="editor-dirty" class="field-help">Your input ZIP stays unchanged.</p></div><div class="actions"><button type="button" class="button secondary" id="editor-undo" disabled>Undo last change</button><button type="button" class="button secondary" id="editor-preview">Refresh preview</button><button type="button" id="editor-review-button">Review &amp; download</button></div></div>
@@ -48,7 +48,7 @@
           <dialog id="editor-day-panel" class="editor-day-panel hidden" aria-labelledby="editor-day-title">
             <div class="section-heading"><div><p class="editor-eyebrow">Edit service on dates</p><h3 id="editor-day-title"></h3><p id="editor-day-subtitle" class="quiet"></p></div><button type="button" class="button secondary" id="editor-day-close">Close day</button></div>
             <label class="editor-day-scope">Apply to<select id="editor-day-scope"><option value="">All routes using each service ID</option></select></label>
-            <div id="editor-day-progress" class="hidden"><p id="editor-day-progress-text">Updating preview…</p><div class="progress-track"><div id="editor-day-progress-bar" role="progressbar" aria-label="Day edit progress" aria-valuemin="0" aria-valuemax="100"></div></div></div><div id="editor-day-before-after" class="editor-day-stats"></div>
+            <div id="editor-day-progress" class="hidden"><p id="editor-day-progress-text" role="status">Updating preview…</p><small id="editor-day-progress-time"></small><div class="progress-track"><div id="editor-day-progress-bar" role="progressbar" aria-label="Current day edit step" aria-valuemin="0" aria-valuemax="100"></div></div></div><div id="editor-day-before-after" class="editor-day-stats"></div>
             <div class="editor-day-columns"><div><h4>Service IDs on these dates</h4><label class="editor-active-search">Filter these service IDs<input id="editor-day-active-search" type="search" placeholder="Service ID or route"></label><div id="editor-day-services"></div></div>
               <div class="editor-day-add"><h4>Add a service ID</h4><label>Find a service ID<input id="editor-day-service-search" type="search" placeholder="Service ID, route number or name"></label><label>Available service IDs<select id="editor-day-add-service"><option value="">Choose a service ID</option></select></label><div id="editor-day-add-info" class="field-help"></div><button type="button" id="editor-day-add-button" disabled>Add to selected dates</button><p class="field-help">Uses this service’s existing trips and times. Choose several IDs in turn to add more schedules.</p></div></div>
             <details class="editor-day-details"><summary>Original service and dated exceptions</summary><div id="editor-day-original"></div></details>
@@ -291,7 +291,7 @@
         </fieldset>
 </div></dialog>
   <dialog id="evidence-dialog" aria-labelledby="evidence-title"><div class="drawer-header"><button type="button" class="button secondary" id="evidence-back" hidden>Back</button><h2 id="evidence-title">Evidence</h2><button type="button" class="close-button" id="evidence-close" aria-label="Close evidence and return">×</button></div><div id="evidence-body"></div></dialog>
-  <footer><span>GTFS Validator</span><span>Version 0.20.4</span></footer>
+  <footer><span>GTFS Validator</span><span>Version 0.20.5</span></footer>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/missing-reports.js" defer></script>
   <script src="/assets/inspection.js" defer></script>

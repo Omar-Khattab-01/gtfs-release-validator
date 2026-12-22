@@ -2,6 +2,7 @@
 from dataclasses import dataclass,field
 from datetime import date,timedelta
 import threading
+import time
 import uuid
 
 from .editor import EditorWorkspace
@@ -16,7 +17,11 @@ class EditorTask:
     id:str=field(default_factory=lambda:uuid.uuid4().hex[:12])
     status:str='running'
     progress:str='Opening editing workspace'
-    percent:int=0
+    percent:float|None=None
+    request_id:str=field(default_factory=lambda:uuid.uuid4().hex)
+    action:str='open'
+    started_at:float=field(default_factory=time.monotonic)
+    elapsed_seconds:float=0
     error:dict|None=None
     workspace:object=None
     generation:dict=field(default_factory=lambda:{'status':'idle'})
@@ -29,10 +34,11 @@ class EditorTask:
         with self.lock:self.progress,self.percent=message,percent
     def generation_update(self,stage,completed=None,total=None):
         with self.lock:self.generation.update(stage=stage,completed_bytes=completed,total_bytes=total)
-    def public(self):
+    def public(self,include_report=True):
         with self.lock:
             return {'id':self.id,'status':self.status,'progress':self.progress,'percent':self.percent,'error':self.error,
-                    'report':self.workspace.report if self.workspace and self.status!='running' else None,
+                    'request_id':self.request_id,'action':self.action,'elapsed_seconds':round(time.monotonic()-self.started_at,1) if self.status=='running' else self.elapsed_seconds,
+                    'report':self.workspace.report if include_report and self.workspace and self.status!='running' else None,
                     'artifact':self.workspace.artifact if self.workspace and self.status!='running' else None,
                     'destination':self.workspace.destination if self.workspace else None,'source':self.workspace.source if self.workspace else None,
                     'generation':dict(self.generation),'validation_options':dict(self.validation_options),'original_run_id':self.original_run_id}
@@ -43,9 +49,13 @@ TASKS={};LOCK=threading.RLock()
 def worker(task,action):
     try:
         action()
-        with task.lock:task.status='ready';task.percent=100;task.error=None
+        with task.lock:
+            task.status='ready';task.progress='Workspace ready' if task.action=='open' else 'Preview ready'
+            task.percent=100;task.error=None;task.elapsed_seconds=round(time.monotonic()-task.started_at,1)
     except Exception as exc:
-        with task.lock:task.status='failed';task.error={'message':str(exc),'details':getattr(exc,'details',{})}
+        with task.lock:
+            task.status='failed';task.error={'message':str(exc),'details':getattr(exc,'details',{})}
+            task.elapsed_seconds=round(time.monotonic()-task.started_at,1)
 
 
 def generate_worker(task,revision,filename):
@@ -72,7 +82,7 @@ def get(handler,path,query):
     value=lambda key,default='':query.get(key,[default])[0]
     task.lock.acquire()
     try:
-        if len(parts)==3:handler._json(200,task.public());return True
+        if len(parts)==3:handler._json(200,task.public(include_report=value('summary')!='1'));return True
         if parts[3]=='generation':handler._json(200,dict(task.generation));return True
         if task.status=='running' or not task.workspace:raise EditConflict('Wait for the editing workspace to finish its current operation')
         workspace=task.workspace;command=parts[3]
@@ -87,7 +97,7 @@ def get(handler,path,query):
                 result={'services':{sid:sorted(active[sid]) for sid in selected if sid in known}}
             finally:store.close()
         elif command=='calendar':
-            month=value('month') or ((workspace.report or {}).get('calendar',{}).get('first_date') or date.today().isoformat())[:7]
+            month=value('month') or ((workspace.report or {}).get('calendar',{}).get('first_date') or workspace.first_date)[:7]
             start=day(month+'-01');end=(start.replace(day=28)+timedelta(days=4)).replace(day=1)
             dates=[(start+timedelta(days=offset)).isoformat() for offset in range((end-start).days)]
             result=workspace.calendar(dates,query.get('route_id'),query.get('service_id'));result['month']=month
@@ -121,6 +131,8 @@ def get(handler,path,query):
 
 
 def post(handler,path,payload):
+    request_id=payload.get('request_id') or uuid.uuid4().hex
+    if not isinstance(request_id,str) or len(request_id)>100:raise EditConflict('Invalid editing request identifier')
     if path=='/api/editors':
         destination=normalize_path(payload.get('destination_path'))
         if not destination:raise EditConflict('Select a destination ZIP to edit')
@@ -133,10 +145,10 @@ def post(handler,path,payload):
         validation_options=editor_validation.options(destination,payload,original)
         with LOCK:
             if len(TASKS)>=4:raise EditConflict('Close an existing editing workspace before opening another')
-            task=EditorTask(validation_options=validation_options,original_run_id=original_id if original else '');TASKS[task.id]=task
+            task=EditorTask(validation_options=validation_options,original_run_id=original_id if original else '',request_id=request_id);TASKS[task.id]=task
         def load():task.workspace=EditorWorkspace(destination,normalize_path(payload.get('source_path')),task.update)
         threading.Thread(target=worker,args=(task,load),daemon=True).start()
-        handler._json(202,{'id':task.id});return
+        handler._json(202,{'id':task.id,'request_id':task.request_id});return
     parts=path.strip('/').split('/');task=TASKS.get(parts[2]) if len(parts)>2 else None
     if not task:raise EditConflict('Editing workspace not found')
     with task.lock:
@@ -162,9 +174,11 @@ def post(handler,path,payload):
         if parts[3]=='preview':
             task.generation={'status':'idle'};task.generation_request=None
             task.validation_log=''
-            task.status='running';task.error=None;task.percent=2
-            threading.Thread(target=worker,args=(task,lambda:task.workspace.preview(payload.get('operations',[]))),daemon=True).start()
-            handler._json(202,{'id':task.id});return
+            operations=payload.get('operations',[])
+            task.status='running';task.error=None;task.percent=None;task.progress='Preparing the current staged changes'
+            task.request_id=request_id;task.action='preview';task.started_at=time.monotonic();task.elapsed_seconds=0
+            threading.Thread(target=worker,args=(task,lambda:task.workspace.preview(operations)),daemon=True).start()
+            handler._json(202,{'id':task.id,'request_id':task.request_id});return
         if parts[3]=='generate':
             revision,filename=payload.get('revision'),payload.get('filename','')
             if not isinstance(revision,str) or not isinstance(filename,str):raise EditConflict('Choose a reviewed revision and a text ZIP filename')

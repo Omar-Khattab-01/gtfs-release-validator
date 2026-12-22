@@ -34,10 +34,13 @@ function editCalendarSelection(){
 }
 async function editLoadCalendar(){
   if(!editState.id||editState.busy)return;
+  const request=++editState.calendarRequest;const workspace=editState.id;const serial=editState.pollSerial;
   try{
     const query=new URLSearchParams({month:editElement('month').value||''});
     if(editElement('calendar-route').value)query.set('route_id',editElement('calendar-route').value);
-    const data=await editFetch(`/${editState.id}/calendar?${query}`);editState.calendar=data;editElement('month').value=data.month;
+    const data=await editFetch(`/${workspace}/calendar?${query}`);
+    if(request!==editState.calendarRequest||workspace!==editState.id||serial!==editState.pollSerial||editState.busy)return;
+    editState.calendar=data;editElement('month').value=data.month;
     const blanks=new Date(data.month+'-01T12:00:00Z').getUTCDay();
     editElement('calendar-grid').innerHTML=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(value=>`<div class="schedule-weekday">${value}</div>`).join('')+'<div class="schedule-blank"></div>'.repeat(blanks)+data.after.map((after,index)=>{
       const before=data.before[index];const changed=JSON.stringify(before)!==JSON.stringify(after);
@@ -45,7 +48,7 @@ async function editLoadCalendar(){
       return `<div class="editor-day ${changed?'changed':''} ${selected?'selected':''} ${focused?'focused':''}"><div class="editor-day-heading"><button type="button" class="editor-day-number" data-edit-open-day="${after.date}" aria-label="Edit ${editDateLabel(after.date)}">${Number(after.date.slice(-2))}</button><label><input type="checkbox" data-edit-date="${after.date}" aria-label="Select ${after.date}" ${selected?'checked':''}></label></div><button type="button" class="editor-day-content" data-edit-open-day="${after.date}" aria-label="View services on ${after.date}">${after.active_service_ids.slice(0,3).map(sid=>`<span class="editor-service-chip" title="${editEscape(sid)}">${editEscape(sid)}</span>`).join('')||'<span class="editor-no-service">No service</span>'}${after.active_service_ids.length>3?`<span class="editor-more-services">+${after.active_service_ids.length-3} more service IDs</span>`:''}<span class="editor-day-totals">${editCount(after.routes.length,'route')} · ${editCount(after.trip_count,'trip')}</span>${changed?'<span class="editor-day-edited">Edited</span>':''}</button></div>`;
     }).join('');
     editCalendarSelection();if(editState.focusDates.length)await editLoadDay();
-  }catch(error){editElement('status').textContent=error.message;}
+  }catch(error){if(request===editState.calendarRequest&&workspace===editState.id&&serial===editState.pollSerial&&!editState.busy)editElement('status').textContent=error.message;}
 }
 editElement('refresh-calendar').addEventListener('click',editLoadCalendar);
 editElement('month').addEventListener('change',editLoadCalendar);
