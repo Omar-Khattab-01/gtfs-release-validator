@@ -3,7 +3,7 @@ from collections import Counter,defaultdict
 from datetime import date,timedelta
 import hashlib
 
-from .editor_schema import ENTITIES,IMPLICIT,OWNERS,REFS,references
+from .editor_schema import ENTITIES,IMPLICIT,OWNERS,REFS,TRANSLATIONS,references
 from .editor_store import EditConflict,fields,quote
 
 DAYS=('monday','tuesday','wednesday','thursday','friday','saturday','sunday')
@@ -182,13 +182,13 @@ def consolidate(store,operation,notices):
     notices.append({'kind':'preserved_trip_schedules','message':'Trip identities, service assignments, stop times, shapes and blocks are preserved.'})
 
 
-def remove_routes(store,operation,notices):
+def remove_routes(store,operation,notices,progress=None):
     ids=set(operation.get('route_ids',[]))
     if not ids or ids-store.ids('route'):raise EditConflict('Select exact existing route IDs')
-    _remove_graph(store,ids,set(),notices)
+    _remove_graph(store,ids,set(),notices,progress)
 
 
-def remove_services(store,operation,notices):
+def remove_services(store,operation,notices,progress=None):
     ids=set(operation.get('service_ids',[]));known=store.ids('service')|store.distinct('trips.txt','service_id')
     if not ids or ids-known:raise EditConflict('Select exact existing service IDs',unknown=sorted(ids-known))
     trips=list(store.select('trips.txt','service_id',ids));affected={row['route_id'] for row in trips}
@@ -202,18 +202,85 @@ def remove_services(store,operation,notices):
         conflicts=[{'trip_id':row['trip_id'],'stop_sequence':row.get('stop_sequence','')} for row in store.rows('stop_times.txt')
                    if row['trip_id'] not in selected_trips and (row.get('pickup_booking_rule_id') in booking or row.get('drop_off_booking_rule_id') in booking)]
         if conflicts:raise EditConflict('This service is also a booking-notice calendar for other trips. Resolve those booking references before removing it.',records=conflicts[:100])
-    _remove_graph(store,empty,ids,notices)
+    _remove_graph(store,empty,ids,notices,progress)
     notices.append({'kind':'service_removal','service_ids':sorted(ids),'removed_trip_count':len(trips),
                     'removed_route_ids':sorted(empty),'retained_routes':[{'route_id':rid,'remaining_trips':remaining[rid]} for rid in sorted(affected-empty)]})
 
 
-def _remove_graph(store,route_ids,service_ids,notices):
+def _reference_specs(store):
+    """Registered reference columns, including translation discriminators."""
+    for name in store.meta:
+        specs=[(col,ns,'',()) for col,ns in REFS.get(name,{}).items() if col in store.columns(name)]
+        if name=='translations.txt' and 'table_name' in store.columns(name):
+            if 'record_id' in store.columns(name):
+                specs.extend(('record_id',ns,'table_name=?',(table,)) for table,(ns,_) in TRANSLATIONS.items())
+            if 'record_sub_id' in store.columns(name):
+                specs.extend(('record_sub_id',ns,'table_name=?',(table,)) for table,ns in (('transfers','stop'),('fare_rules','route')))
+        if specs:yield name,specs
+
+
+def _graph_targets(store,targets):
+    store.db.execute('CREATE TEMP TABLE IF NOT EXISTS _removal_targets (namespace TEXT,value TEXT,PRIMARY KEY(namespace,value)) WITHOUT ROWID')
+    store.db.execute('DELETE FROM _removal_targets')
+    store.db.executemany('INSERT INTO _removal_targets VALUES (?,?)',targets)
+
+
+def _reference_rows(store,targets):
+    """Read matching row IDs through their reference indexes, once per row."""
+    if not targets:return
+    _graph_targets(store,targets);namespaces={ns for ns,_ in targets}
+    for name,specs in _reference_specs(store):
+        queries=[];params=[]
+        for col,ns,condition,args in specs:
+            if ns not in namespaces:continue
+            queries.append(f'SELECT _editor_n FROM {store.table(name)} WHERE {quote(col)} IN (SELECT value FROM _removal_targets WHERE namespace=?)'+(' AND '+condition if condition else ''))
+            params.extend((ns,*args))
+        if queries:
+            # UNION/IN materializes a deduplicated ID set before deletion. A
+            # transfer matching two fields must be logged and deleted only once.
+            for row in store.rows(name,'_editor_n IN ('+' UNION '.join(queries)+')',params):yield name,row
+
+
+def _defined(store,namespace,value):
+    definitions=list(ENTITIES[namespace])
+    if namespace=='network' and not store.exists('networks.txt') and not store.exists('route_networks.txt'):
+        definitions.append(('routes.txt','network_id'))
+    for name,col in definitions:
+        if col in store.columns(name):
+            cursor=store.db.execute(f'SELECT 1 FROM {store.table(name)} WHERE {quote(col)}=? LIMIT 1',(value,))
+            found=cursor.fetchone();cursor.close()
+            if found:return True
+    return False
+
+
+def _live_candidates(store,candidates):
+    """Existence checks protect shared support without loading every call."""
+    live=set()
+    if not candidates:return live
+    _graph_targets(store,candidates);namespaces={ns for ns,_ in candidates}
+    for name,specs in _reference_specs(store):
+        owner=OWNERS.get(name);owner_sql='';owner_args=()
+        if owner and owner[0] in namespaces and owner[1] in store.columns(name):
+            owner_sql=f' AND NOT EXISTS (SELECT 1 FROM _removal_targets AS owners WHERE owners.namespace=? AND owners.value=data.{quote(owner[1])})'
+            owner_args=(owner[0],)
+        for col,ns,condition,args in specs:
+            if ns not in namespaces:continue
+            query=f'SELECT targets.value FROM _removal_targets AS targets WHERE targets.namespace=? AND EXISTS (SELECT 1 FROM {store.table(name)} AS data WHERE data.{quote(col)}=targets.value'+(' AND '+condition if condition else '')+owner_sql+')'
+            live.update((ns,row['value']) for row in store.db.execute(query,(ns,*args,*owner_args)))
+    return live
+
+
+def _remove_graph(store,route_ids,service_ids,notices,progress=None):
     removed={('route',value) for value in route_ids}|{('service',value) for value in service_ids}
-    candidates=set();removed_counts=Counter();implicit_candidates=set();definition_candidates=set()
+    candidates=set();removed_counts=Counter();implicit_candidates=set();definition_candidates=set();total=0
+    if progress:progress('Finding the selected trips and related records')
     def remove(name,row):
+        nonlocal total
         record=fields(row)
         candidates.update((ns,value) for _,ns,value in references(name,record) if ns not in {'route','trip'})
         store.delete(name,row);removed_counts[name]+=1
+        total+=1
+        if progress and total%1000==0:progress(f'Removed {total:,} affected records')
         if name in OWNERS:
             ns,col=OWNERS[name]
             if record.get(col):definition_candidates.add((ns,record[col]))
@@ -226,38 +293,31 @@ def _remove_graph(store,route_ids,service_ids,notices):
     for name,col in ENTITIES['service']:
         for row in list(store.select(name,col,service_ids)):remove(name,row)
     def mark_missing():
-        for ns in {ns for ns,_ in definition_candidates|implicit_candidates}:
-            existing=store.ids(ns)
-            removed.update((other,value) for other,value in definition_candidates|implicit_candidates if other==ns and value not in existing)
+        removed.update((ns,value) for ns,value in definition_candidates|implicit_candidates if not _defined(store,ns,value))
     mark_missing()
     while True:
         count=sum(removed_counts.values())
-        for name in list(store.meta):
-            if name not in REFS and name!='translations.txt':continue
-            for row in store.rows(name):
-                if any((ns,value) in removed for _,ns,value in references(name,fields(row))):remove(name,row)
+        for name,row in _reference_rows(store,removed):remove(name,row)
         mark_missing()
         if sum(removed_counts.values())==count:break
     # Candidate-only reachability: pre-existing unused rows never become cleanup
     # targets. Surviving platform, pathway and optional-file references keep a
     # supporting entity live, including its station parents.
-    pending=list(candidates)
+    if progress:progress(f'Removed {removed_counts["trips.txt"]:,} trips and {removed_counts["stop_times.txt"]:,} stop-time rows; checking shared stops and shapes')
+    pending=list(candidates);edges=defaultdict(set)
     while pending:
         ns,value=pending.pop()
         if ns in IMPLICIT or ns in {'route','trip'}:continue
-        for name,row in store.group(ns,value):
-            for _,other,target in references(name,fields(row)):
-                item=(other,target)
-                if item not in candidates and other not in {'route','trip'}:candidates.add(item);pending.append(item)
-    live=set();edges=defaultdict(set)
-    for name in store.meta:
-        for row in store.rows(name) if name in REFS or name=='translations.txt' else ():
-            record=fields(row);owner=None
-            if name in OWNERS:
-                ns,col=OWNERS[name];owner=(ns,record.get(col,''))
-            targets={(ns,value) for _,ns,value in references(name,record)} & candidates
-            if owner in candidates:edges[owner].update(targets-{owner})
-            else:live.update(targets)
+        # Geometry points cannot reference other support. Avoid reading a large
+        # shape just to discover an empty set of outgoing relationships.
+        for name,col in ENTITIES[ns]:
+            if name not in REFS and name!='translations.txt':continue
+            for row in store.select(name,col,[value]):
+                for _,other,target in references(name,fields(row)):
+                    item=(other,target)
+                    if item!=(ns,value) and other not in {'route','trip'}:edges[(ns,value)].add(item)
+                    if item not in candidates and other not in {'route','trip'}:candidates.add(item);pending.append(item)
+    live=_live_candidates(store,candidates)
     pending=list(live)
     while pending:
         for target in edges[pending.pop()]-live:live.add(target);pending.append(target)
@@ -266,9 +326,8 @@ def _remove_graph(store,route_ids,service_ids,notices):
         for name,row in list(store.group(ns,value)):remove(name,row)
     mark_missing()
     # Remove now-dangling rows after supporting records were pruned.
-    for name in store.meta:
-        for row in store.rows(name) if name in REFS or name=='translations.txt' else ():
-            if any((ns,value) in removed for _,ns,value in references(name,fields(row))):remove(name,row)
+    if progress:progress('Checking the remaining references after removal')
+    for name,row in _reference_rows(store,removed):remove(name,row)
     notices.append({'kind':'route_removal' if not service_ids else 'service_dependencies_removed','removed':dict(removed_counts),'shared_records_retained':len(live),
                     'retained_support':[{'namespace':ns,'id':value} for ns,value in sorted(live)],'support_candidates':len(candidates)})
 

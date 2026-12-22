@@ -17,6 +17,8 @@ Open **Routes & service IDs**, choose **Routes** or **Service IDs**, search, the
 
 Removing a service ID deletes its trips, calendars and registered dependent records. It deletes a route only if that route loses all its trips through this removal. Other schedules on a shared route remain, and unrelated pre-existing empty routes remain. A booking-notice calendar required by other trips must be resolved before deleting its service ID.
 
+Route and service removal look up the affected records through their reference indexes. Shared stops and shapes are checked without loading every unrelated stop-time row or geometry point. Progress identifies dependency removal and shared-record checks. The subsequent full-feed validation and ZIP verification still check the complete edited export, so their duration depends on the feed's size.
+
 ## Review and save
 
 Use **Undo last change** to reverse the last action. **Change list** lets you remove, reorder or edit staged operations. **More tools** retains route consolidation, imports, date ranges and advanced conflict resolution.

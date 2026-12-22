@@ -162,10 +162,10 @@ def verify_archive(path,original,store):
                 with output.open(name) as raw:
                     reader=csv.reader(io.TextIOWrapper(raw,encoding=item['encoding'],newline=''))
                     if next(reader)!=item['headers']:raise EditConflict('Output header differs from the staging store',file=name)
-                    wanted=iter(store.rows(name));count=0
+                    wanted=iter(store.values(name));count=0
                     for values in reader:
                         row=next(wanted,None)
-                        if row is None or values!=[row[col] for col in item['columns']]:raise EditConflict('Serialized row or field differs from staged data',file=name,row=count+2)
+                        if row is None or tuple(values)!=row:raise EditConflict('Serialized row or field differs from staged data',file=name,row=count+2)
                         count+=1
                     if next(wanted,None) is not None:raise EditConflict('Output rows were truncated',file=name)
                 comparisons.append({'file':name,'content':'every row and field verified','rows':count})
@@ -247,8 +247,8 @@ class EditorWorkspace:
                     snapshot=len(notices)
                     try:
                         kind=operation.get('type')
-                        if kind=='remove_routes':remove_routes(work,operation,notices)
-                        elif kind=='remove_services':remove_services(work,operation,notices)
+                        if kind=='remove_routes':remove_routes(work,operation,notices,progress=lambda message:self.progress(message,None))
+                        elif kind=='remove_services':remove_services(work,operation,notices,progress=lambda message:self.progress(message,None))
                         elif kind=='consolidate_routes':consolidate(work,operation,notices)
                         elif kind=='calendar':
                             aliases={row['destination_id']:row['source_id'] for row in work.db.execute("SELECT * FROM _crosswalk WHERE namespace='service' AND action='isolated'")}

@@ -72,6 +72,13 @@ class Store:
     def rows(self,name,where='',args=()):
         if not self.exists(name):return iter(())
         return iter(self.db.execute(f'SELECT * FROM {self.table(name)}'+(' WHERE '+where if where else '')+' ORDER BY _editor_n',args))
+    def values(self,name):
+        """Ordered field tuples for CSV writing and full serialized-field checks."""
+        if not self.exists(name):return
+        cursor=self.db.cursor();cursor.row_factory=None
+        try:
+            yield from cursor.execute('SELECT '+','.join(map(quote,self.columns(name)))+f' FROM {self.table(name)} ORDER BY _editor_n')
+        finally:cursor.close()
     def select(self,name,col,values):
         if col not in self.columns(name):return iter(())
         values=list(values)
@@ -219,4 +226,4 @@ def write_archive(store,original,output):
                     item=store.meta[name]
                     with io.TextIOWrapper(raw,encoding=item['encoding'],newline='') as text:
                         writer=csv.writer(text,lineterminator=item['eol']);writer.writerow(item['headers'])
-                        for row in store.rows(name):writer.writerow([row[col] for col in item['columns']])
+                        writer.writerows(store.values(name))
