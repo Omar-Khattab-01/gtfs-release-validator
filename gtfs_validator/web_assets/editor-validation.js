@@ -5,13 +5,12 @@ function editValidationOptions(){
   return {run_agency:checked('run-agency'),run_mobility:checked('run-mobility'),validation_date:value('validation-date')||new Date().toISOString().slice(0,10),mobility_jar:value('mobility-jar'),sort_reference:value('sort-reference'),release_policy:true};
 }
 function editInvalidateValidation(){
-  const panel=editElement('output-validation');panel.classList.remove('hidden');
-  panel.innerHTML='<p>Generate the edited ZIP to refresh its full validation log. The original audit remains unchanged.</p>';
+  const panel=editElement('output-validation');panel.classList.add('hidden');panel.replaceChildren();
 }
 function editRenderOutputValidation(artifact){
   const panel=editElement('output-validation');panel.classList.remove('hidden');
   const validation=artifact.validation;
-  if(!validation){panel.innerHTML='<p>Archive verification is complete. Full export validation has not run for this output. Open it in the validator to run those checks.</p>';return;}
+  if(!validation){editInvalidateValidation();return;}
   const query=new URLSearchParams({revision:artifact.revision,sha256:artifact.sha256,profile_id:validation.profile_id});
   const requested={technical:true,agency:validation.settings?.run_agency,mobility:validation.settings?.run_mobility};
   const labels={technical:'GTFS checks',agency:'OC Transpo',mobility:'MobilityData'};
@@ -34,4 +33,36 @@ async function editOpenOutputLog(validation){
     selectValidation(validation.role,typeof finalEngine==='string'?finalEngine:'technical');
     document.querySelector('.workspace-tab[data-view="final"]').click();
   }catch(error){editElement('status').textContent='Could not open the edited validation log: '+error.message;}
+}
+
+async function editValidateOutput(artifact){
+  if(editState.busy||editState.generating)return;
+  try{
+    if(editState.dirty||!editState.report?.ready||artifact.revision!==editState.report.revision)throw Error('Create the current edited ZIP before running validation.');
+    editState.generating=true;editState.outputAction='validate';editBusy(true);editInvalidateValidation();
+    editOutputProgress({stage:'Starting optional export validation'});
+    editElement('status').textContent='Running validation for the created ZIP…';
+    editElement('output-status').textContent='The ZIP is already created. Optional validation is running.';
+    await editFetch('/'+editState.id+'/validate',{revision:artifact.revision,sha256:artifact.sha256,validation_options:editValidationOptions()});
+    let result;
+    for(;;){
+      const data=await editFetch('/'+editState.id+'/generation');
+      if(data.revision&&data.revision!==artifact.revision)throw Error('The validation result belongs to a different edit revision.');
+      if(data.action&&data.action!=='validate')throw Error('The validation request was replaced by another output operation.');
+      if(data.status==='failed')throw Error(data.error?.message||'Validation could not complete.');
+      if(data.status==='complete'){result=data.artifact;break;}
+      if(data.status!=='running')throw Error('Validation did not start.');
+      editOutputProgress(data);await new Promise(resolve=>setTimeout(resolve,400));
+    }
+    if(!result?.validation||result.sha256!==artifact.sha256||result.revision!==artifact.revision)throw Error('Validation completed without a matching output log.');
+    editOutputArtifact(result);const validation=result.validation;
+    const state=validation.status==='incomplete'?'failed':validation.decision?.startsWith('ELIGIBLE')?'complete':'review';
+    editOutputResult(state,validation.status==='incomplete'?'Validation incomplete':state==='review'?'Validation needs review':'Validation complete',result.filename);
+    editElement('status').textContent=`Validation: ${validation.decision}`;
+    editElement('output-status').textContent='The created ZIP remains ready to download.';
+  }catch(error){
+    editOutputResult('failed','Validation could not complete',error.message+' The created ZIP remains available.');
+    editElement('status').textContent=error.message;
+    editElement('output-status').textContent='The created ZIP remains ready to download.';
+  }finally{editState.generating=false;editState.outputAction='';editBusy(false);editValidateOutputName();}
 }

@@ -65,7 +65,7 @@ class EditorProcessingTests(unittest.TestCase):
     def test_quick_staging_defers_zip_and_full_checks_until_verification(self):
         workspace=self.workspace();one=change('one','2026-10-13');two=change('two','2026-10-14')
         original=self.source.read_bytes()
-        with patch('gtfs_validator.editor.validate_feed',side_effect=AssertionError('Unexpected complete validation')),patch('gtfs_validator.editor.write_archive',side_effect=AssertionError('Unexpected ZIP rebuild')):
+        with patch('gtfs_validator.engine.validate_feed',side_effect=AssertionError('Unexpected complete validation')),patch('gtfs_validator.editor.write_archive',side_effect=AssertionError('Unexpected ZIP rebuild')):
             staged=workspace.preview([one],verify=False)
             self.assertTrue(staged['staged']);self.assertFalse(staged['ready']);self.assertIsNone(staged['output_sha256'])
             self.assertFalse((workspace.root/'preview.zip').exists())

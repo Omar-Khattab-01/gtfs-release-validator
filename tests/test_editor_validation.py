@@ -65,8 +65,13 @@ class EditedValidationTests(unittest.TestCase):
     def preview(self,ident,operations):
         self.request(f'/api/editors/{ident}/preview',{'operations':operations});data=self.wait('/api/editors/'+ident)
         self.assertEqual('ready',data['status'],data.get('error'));self.assertTrue(data['report']['ready'],data['report']['errors']);return data['report']
-    def generate(self,ident,report,**extra):
+    def generate(self,ident,report,*,validate=True,**extra):
         self.request(f'/api/editors/{ident}/generate',{'revision':report['revision'],**extra});data=self.wait(f'/api/editors/{ident}/generation')
+        self.assertEqual('complete',data['status'],data.get('error'));artifact=data['artifact'];self.assertNotIn('validation',artifact)
+        if not validate:return artifact
+        payload={'revision':artifact['revision'],'sha256':artifact['sha256']}
+        if 'validation_options' in extra:payload['validation_options']=extra['validation_options']
+        self.request(f'/api/editors/{ident}/validate',payload);data=self.wait(f'/api/editors/{ident}/generation')
         self.assertEqual('complete',data['status'],data.get('error'));return data['artifact']
     def log(self,ident,artifact):
         query=urllib.parse.urlencode({'revision':artifact['revision'],'sha256':artifact['sha256'],'profile_id':artifact['validation']['profile_id']})
@@ -75,7 +80,65 @@ class EditedValidationTests(unittest.TestCase):
         table=next(table for table in log['audit']['validations']['final']['agency']['files'] if table['file']=='routes.txt')
         return [item['message'] for level in ('errors','warnings') for item in table[level] if 'route_color' in item['message'] or 'route_text_color' in item['message']]
 
-    def test_quick_stage_then_generate_runs_full_checks_and_refreshes_report_and_log(self):
+    def test_open_stage_and_create_never_run_validators_even_when_all_engines_are_enabled(self):
+        jobs=set(JOBS);original=self.path.read_bytes()
+        with patch('gtfs_validator.engine.validate_feed',side_effect=AssertionError('No specification checks during editing')) as core,patch('gtfs_validator.editor_validation.validate_output',side_effect=AssertionError('No full audit during ZIP creation')) as audit,patch('gtfs_validator.web.agency_checks',side_effect=AssertionError('No OC Transpo during creation')) as agency,patch('gtfs_validator.web.mobility_checks',side_effect=AssertionError('No canonical validator during creation')) as mobility:
+            payload={'destination_path':str(self.path),'validation_options':{'run_agency':True,'run_mobility':True,'mobility_jar':'unavailable.jar'}}
+            ident=self.request('/api/editors',payload)['id'];self.editors.append(ident);self.assertEqual('ready',self.wait('/api/editors/'+ident)['status'])
+            operation={'id':'remove-a','type':'remove_routes','route_ids':['rA']}
+            self.request(f'/api/editors/{ident}/stage',{'operations':[operation]});staged=self.wait('/api/editors/'+ident)['report']
+            artifact=self.generate(ident,staged,validate=False,validation_options={'run_agency':True,'run_mobility':True})
+            for engine in (core,audit,agency,mobility):engine.assert_not_called()
+        report=self.request('/api/editors/'+ident)['report'];self.assertTrue(report['ready']);self.assertEqual('not_run',report['validation']['status'])
+        self.assertIsNone(report['validation']['after_counts']);self.assertNotIn('validation',artifact);self.assertEqual(jobs,set(JOBS))
+        with zipfile.ZipFile(artifact['path']) as archive:
+            self.assertIsNone(archive.testzip());self.assertNotIn(b'rA,',archive.read('routes.txt'));self.assertIn(b'rB,',archive.read('routes.txt'))
+        with self.assertRaises(urllib.error.HTTPError):self.request(f'/api/editors/{ident}/output-validation.json')
+        self.assertEqual(original,self.path.read_bytes())
+
+    def test_explicit_field_edit_is_verified_without_spec_checks_then_optional_validation_reports_it(self):
+        ident=self.open();operation={'id':'requested-time','type':'resolve_record','file':'stop_times.txt','row_id':1,'action':'update','fields':{'arrival_time':'invalid-time'}}
+        report=self.preview(ident,[operation]);self.assertEqual('not_run',report['validation']['status'])
+        artifact=self.generate(ident,report,validate=False);before=Path(artifact['path']).read_bytes()
+        self.assertNotIn('validation',artifact)
+        self.request(f'/api/editors/{ident}/validate',{'revision':artifact['revision'],'sha256':artifact['sha256']})
+        result=self.wait(f'/api/editors/{ident}/generation');self.assertEqual('complete',result['status'],result.get('error'))
+        audited=result['artifact'];log=self.log(ident,audited)
+        self.assertTrue(any(row['rule_id']=='TIME002' for row in log['audit']['validations']['final']['technical']['findings']))
+        self.assertEqual(before,Path(artifact['path']).read_bytes());self.assertEqual(artifact['sha256'],audited['sha256'])
+
+    def test_validation_of_an_old_revision_or_different_sha_cannot_start(self):
+        ident=self.open();report=self.preview(ident,[]);artifact=self.generate(ident,report,validate=False)
+        jobs=set(JOBS)
+        with patch('gtfs_validator.editor_validation.validate_output') as audit:
+            for payload in ({'revision':artifact['revision'],'sha256':'wrong-sha'},{'revision':'old-revision','sha256':artifact['sha256']}):
+                with self.assertRaises(urllib.error.HTTPError):self.request(f'/api/editors/{ident}/validate',payload)
+            audit.assert_not_called()
+        self.assertEqual(jobs,set(JOBS));self.assertEqual(artifact,self.request('/api/editors/'+ident)['artifact'])
+
+    def test_optional_validation_is_single_flight_and_failure_keeps_the_created_zip(self):
+        ident=self.open();report=self.preview(ident,[]);artifact=self.generate(ident,report,validate=False)
+        before=Path(artifact['path']).read_bytes();entered=threading.Event();release=threading.Event()
+        payload={'revision':artifact['revision'],'sha256':artifact['sha256']}
+        def fail(*args):
+            entered.set();release.wait(10);raise OSError('Optional audit unavailable')
+        with patch('gtfs_validator.editor_validation.validate_output',side_effect=fail) as audit:
+            try:
+                self.request(f'/api/editors/{ident}/validate',payload);self.assertTrue(entered.wait(5))
+                self.assertEqual('running',self.request(f'/api/editors/{ident}/validate',payload)['generation']['status'])
+                self.assertEqual(before,self.request(f'/api/editors/{ident}/output.zip'))
+                for action,body in [('generate',{'revision':report['revision']}),('close',{}),('stage',{'operations':[]})]:
+                    with self.assertRaises(urllib.error.HTTPError) as error:self.request(f'/api/editors/{ident}/{action}',body)
+                    self.assertEqual(409,error.exception.code)
+                with self.assertRaises(urllib.error.HTTPError):self.request(f'/api/editors/{ident}/output-validation.json')
+                audit.assert_called_once()
+            finally:release.set()
+            result=self.wait(f'/api/editors/{ident}/generation')
+        self.assertEqual('failed',result['status']);self.assertIn('Optional audit unavailable',result['error']['message'])
+        self.assertEqual(artifact,self.request('/api/editors/'+ident)['artifact']);self.assertEqual(before,self.request(f'/api/editors/{ident}/output.zip'))
+        self.assertEqual([],TASKS[ident].workspace.operations);self.assertEqual('not_run',TASKS[ident].workspace.report['validation']['status'])
+
+    def test_quick_stage_then_generate_and_requested_validation_refresh_their_separate_reports(self):
         ident=self.open();before=self.path.read_bytes();operation={'id':'remove-a','type':'remove_routes','route_ids':['rA']}
         self.request(f'/api/editors/{ident}/stage',{'operations':[operation]});staged=self.wait('/api/editors/'+ident)['report']
         self.assertTrue(staged['staged']);self.assertFalse(staged['ready'])
@@ -157,10 +220,10 @@ class EditedValidationTests(unittest.TestCase):
         self.assertTrue(any('route_long_name' in item['message'] and 'rA' in item['message'] for item in routes['warnings']+routes['errors']))
         self.assertFalse(log['summary']['decision'].startswith('ELIGIBLE'))
 
-    def test_full_log_keeps_more_than_100_preview_findings_and_250_agency_records(self):
+    def test_requested_full_log_keeps_more_than_100_findings_and_250_agency_records(self):
         bad_stops=FILES['stops.txt']+''.join(f'bad{i},Stop,invalid,-75.6,0,,0\n' for i in range(160))
         self.write_routes(160,stops=bad_stops);ident=self.open();report=self.preview(ident,[])
-        self.assertGreater(len(report['validation']['findings']),100)
+        self.assertEqual('not_run',report['validation']['status'])
         artifact=self.generate(ident,report);log=self.log(ident,artifact);technical=log['audit']['validations']['final']['technical']
         self.assertGreater(len(technical['findings']),100)
         routes=next(table for table in log['audit']['validations']['final']['agency']['files'] if table['file']=='routes.txt')

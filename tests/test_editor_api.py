@@ -94,7 +94,7 @@ class EditorApiTests(unittest.TestCase):
                 request(f'/api/editors/{ident}/generate',{'revision':artifact['revision'],'filename':'corrected'})
                 artifact=generated(ident)['artifact']
                 self.assertEqual({key:previous[key] for key in ('path','filename','sha256','revision')},{key:artifact[key] for key in ('path','filename','sha256','revision')})
-                self.assertNotEqual(previous['validation']['run_id'],artifact['validation']['run_id'])
+                self.assertNotIn('validation',previous);self.assertNotIn('validation',artifact)
                 run=request('/api/runs',{'final_path':artifact['path']})['id']
                 for _ in range(100):
                     result=request('/api/runs/'+run)

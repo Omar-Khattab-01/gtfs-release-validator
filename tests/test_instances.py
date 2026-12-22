@@ -53,8 +53,11 @@ class IndependentInstancesTests(unittest.TestCase):
                 self.assertTrue(preview['report']['ready'],preview.get('error'))
                 request(base,f'/api/editors/{ident}/generate',{'revision':preview['report']['revision'],'filename':'independent.zip'})
                 result=wait(base,f'/api/editors/{ident}/generation');self.assertEqual('complete',result['status'],result.get('error'))
-                artifact=result['artifact'];self.assertEqual('complete',artifact['validation']['status'])
+                artifact=result['artifact'];self.assertNotIn('validation',artifact)
                 data=request(base,f'/api/editors/{ident}/output.zip');self.assertEqual(artifact['sha256'],hashlib.sha256(data).hexdigest())
+                request(base,f'/api/editors/{ident}/validate',{'revision':artifact['revision'],'sha256':artifact['sha256']})
+                validated=wait(base,f'/api/editors/{ident}/generation');self.assertEqual('complete',validated['status'],validated.get('error'))
+                artifact=validated['artifact'];self.assertEqual('complete',artifact['validation']['status'])
                 log=request(base,f'/api/editors/{ident}/output-validation.json')
                 self.assertEqual(artifact['sha256'],log['edited_export']['output_sha256'])
                 with zipfile.ZipFile(io.BytesIO(data)) as output,zipfile.ZipFile(path) as source:

@@ -167,14 +167,61 @@ test('Generating shows progress immediately, blocks duplicate clicks, and announ
   vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'reviewed'};editState.operations=[{id:'keep',type:'calendar'}];editState.dirty=false",context);
   node('editor-output-name').value='Custom export';const pending=vm.runInContext('editGenerate()',context);
   assert.equal(true,node('editor-generate').disabled);assert.equal(true,node('editor-output-name').disabled);
-  assert.equal('Creating verified ZIP…',node('editor-generate').textContent);assert.equal('true',node('editor-output-panel').attributes['aria-busy']);
+  assert.equal('Creating ZIP…',node('editor-generate').textContent);assert.equal('true',node('editor-output-panel').attributes['aria-busy']);
   assert.equal(false,node('editor-generation-progress').classList.contains('hidden'));assert.equal(undefined,node('editor-generation-meter').attributes.value);
   await vm.runInContext('editGenerate()',context);assert.equal(1,requests);
   resolveStart({ok:true,json:async()=>({id:'workspace'})});await pending;
-  assert.equal('complete',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/ZIP created and verified.*Custom export.zip/);
+  assert.equal('complete',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/ZIP created.*Custom export.zip/);
   assert.match(node('editor-downloads').innerHTML,/Download Custom export.zip/);assert.equal(false,node('editor-generate').disabled);
   assert.equal('false',node('editor-output-panel').attributes['aria-busy']);assert.equal(1,vm.runInContext('editState.operations.length',context));
   assert.equal(false,vm.runInContext('editState.dirty',context));
+});
+
+test('Create ZIP never reads validation settings or starts an audit; validation requires its separate button',async()=>{
+  const {context,node}=setup();const requests=[];
+  const artifact={path:'/tmp/created.zip',filename:'created.zip',revision:'current',sha256:'current-sha'};
+  const audited={...artifact,validation:{status:'complete',run_id:'audit',profile_id:'profile',decision:'NEEDS REVIEW',settings:{run_agency:true,run_mobility:true}}};
+  let validating=false;
+  context.editFetch=async(endpoint,payload)=>{
+    requests.push({endpoint,payload});
+    if(endpoint.endsWith('/generate'))return {};
+    if(endpoint.endsWith('/validate')){validating=true;return {};}
+    return {status:'complete',action:validating?'validate':'generate',revision:'current',artifact:validating?audited:artifact};
+  };
+  context.editValidationOptions=()=>{throw Error('Creation must not read validator settings');};
+  vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'current'};editState.dirty=false",context);
+  await vm.runInContext('editGenerate()',context);
+  assert.deepEqual(requests.map(request=>request.endpoint),['/workspace/generate','/workspace/generation']);
+  assert.equal(undefined,requests[0].payload.validation_options);assert.equal(false,validating);
+  assert.equal(true,node('editor-output-validation').classList.contains('hidden'));
+  assert.match(node('editor-generation-result').innerHTML,/ZIP created/);
+  assert.match(node('editor-downloads').innerHTML,/Download created.zip/);assert.match(node('editor-downloads').innerHTML,/Validate corrected export/);
+  context.editValidationOptions=()=>({run_agency:true,run_mobility:true});
+  await node('#editor-validate-output').events.click();
+  assert.equal(true,validating);const request=requests.find(request=>request.endpoint.endsWith('/validate'));
+  assert.equal('current-sha',request.payload.sha256);assert.equal('current',request.payload.revision);
+  assert.equal(true,request.payload.validation_options.run_mobility);
+  assert.match(node('editor-output-validation').innerHTML,/NEEDS REVIEW/);
+  assert.match(node('editor-downloads').innerHTML,/Download created.zip/);
+});
+
+test('An optional validation failure preserves the created download and staged edits',async()=>{
+  const {context,node}=setup();let release;let calls=0;
+  vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'current'};editState.operations=[{id:'remove',type:'remove_routes'}];editState.dirty=false;editOutputArtifact({path:'/tmp/created.zip',filename:'created.zip',revision:'current',sha256:'current-sha'})",context);
+  const download=node('editor-downloads').innerHTML;
+  context.editFetch=async endpoint=>{calls++;if(endpoint.endsWith('/validate'))return new Promise(resolve=>release=resolve);return {status:'failed',action:'validate',revision:'current',error:{message:'Audit unavailable'}};};
+  context.created={path:'/tmp/created.zip',filename:'created.zip',revision:'current',sha256:'current-sha'};
+  const pending=vm.runInContext('editValidateOutput(created)',context);
+  assert.equal(true,node('#editor-validate-output').disabled);assert.equal(true,node('editor-generate').disabled);
+  assert.equal('Create ZIP',node('editor-generate').textContent);
+  assert.match(node('editor-generation-hint').textContent,/created ZIP remains available to download/);
+  assert.equal('Current export validation step',node('editor-generation-meter').attributes['aria-label']);
+  await vm.runInContext('editValidateOutput(created)',context);assert.equal(1,calls);
+  release({});await pending;
+  assert.equal(download,node('editor-downloads').innerHTML);assert.equal(false,node('#editor-validate-output').disabled);
+  assert.equal(false,node('editor-generate').disabled);assert.equal(1,vm.runInContext('editState.operations.length',context));
+  assert.match(node('editor-generation-result').innerHTML,/Validation could not complete.*Audit unavailable.*ZIP remains available/);
+  assert.equal(true,node('editor-output-validation').classList.contains('hidden'));
 });
 
 test('ZIP failures are visible at the output controls and retain the previous download and staged edits',async()=>{
@@ -217,8 +264,8 @@ test('Generation shows measured byte progress for a step and indeterminate progr
 test('Edited validation shows current SHA and profile, keeps unresolved findings, and opens the existing full audit',async()=>{
   const {context,node}=setup();const artifact={path:'/tmp/edited.zip',filename:'edited.zip',revision:'revision-A',sha256:'sha-A',validation:{status:'complete',run_id:'edited-audit',role:'final',profile_id:'profile-A',decision:'NEEDS REVIEW',settings:{run_agency:true,run_mobility:false,validation_date:'2026-10-01'},engine_statuses:{technical:'complete',agency:'complete',mobility:'not_requested'},engine_counts:{technical:{error:0,warning:1},agency:{errors:2,warnings:3},mobility:null},issues:[]}};
   vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'revision-A'};editState.dirty=false",context);
-  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/generate')?{id:'workspace'}:{status:'complete',revision:'revision-A',artifact}});
-  await vm.runInContext('editGenerate()',context);
+  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/validate')?{id:'workspace'}:{status:'complete',revision:'revision-A',artifact}});
+  context.outputArtifact=artifact;await vm.runInContext('editValidateOutput(outputArtifact)',context);
   assert.equal('review',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/needs review/);
   assert.match(node('editor-output-validation').innerHTML,/sha-A/);assert.match(node('editor-output-validation').innerHTML,/profile-A/);
   assert.match(node('editor-output-validation').innerHTML,/output-validation.json\?revision=revision-A/);assert.match(node('editor-output-validation').innerHTML,/NEEDS REVIEW/);
@@ -230,9 +277,9 @@ test('Edited validation shows current SHA and profile, keeps unresolved findings
 test('A failed full validator never appears clean while the verified ZIP remains downloadable',async()=>{
   const {context,node}=setup();const artifact={path:'/tmp/edited.zip',filename:'edited.zip',revision:'revision-A',sha256:'sha-A',validation:{status:'incomplete',run_id:'failed-audit',role:'final',profile_id:'profile-A',decision:'VALIDATION INCOMPLETE',settings:{run_agency:true,run_mobility:false},engine_statuses:{technical:'complete',agency:'failed',mobility:'not_requested'},engine_counts:{technical:{error:0,warning:0},agency:null,mobility:null},issues:['Agency validator unavailable']}};
   vm.runInContext("editState.id='workspace';editState.report={ready:true,revision:'revision-A'};editState.dirty=false",context);
-  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/generate')?{id:'workspace'}:{status:'complete',revision:'revision-A',artifact}});
-  await vm.runInContext('editGenerate()',context);
-  assert.equal('failed',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/validation incomplete/);
+  context.fetch=async url=>({ok:true,json:async()=>url.endsWith('/validate')?{id:'workspace'}:{status:'complete',revision:'revision-A',artifact}});
+  context.outputArtifact=artifact;await vm.runInContext('editValidateOutput(outputArtifact)',context);
+  assert.equal('failed',node('editor-generation-result').attributes['data-state']);assert.match(node('editor-generation-result').innerHTML,/Validation incomplete/);
   assert.match(node('editor-output-validation').innerHTML,/Agency validator unavailable/);assert.match(node('editor-output-validation').innerHTML,/VALIDATION INCOMPLETE/);
   assert.match(node('editor-output-validation').innerHTML,/<td>failed<\/td><td>—<\/td>/);assert.match(node('editor-downloads').innerHTML,/Download edited.zip/);
 });
@@ -256,10 +303,10 @@ test('Creating a ZIP from staged changes refreshes the verified report returned 
   vm.runInContext("editState.id='workspace';editState.report={revision:'current',ready:false,staged:true,errors:[]};editState.operations=[{id:'remove'}];editState.dirty=false",context);
   await vm.runInContext('editGenerate()',context);
   assert.deepEqual(requests,['/workspace/generate','/workspace/generation']);assert.equal(true,vm.runInContext('editState.report.ready',context));
-  assert.match(node('editor-generation-result').innerHTML,/ZIP created and verified/);assert.match(node('editor-downloads').innerHTML,/Corrected.zip/);
+  assert.match(node('editor-generation-result').innerHTML,/ZIP created/);assert.match(node('editor-downloads').innerHTML,/Corrected.zip/);
 });
 
-test('Deferred validation failure replaces the pending report and blocks another unresolved generation',async()=>{
+test('Deferred reference verification failure replaces the pending report and blocks another unresolved generation',async()=>{
   const {context,node}=setup();context.editRenderReview=()=>{};
   context.editFetch=async(endpoint)=>endpoint.endsWith('/generate')?{}:{status:'failed',revision:'current',report:{revision:'current',ready:false,staged:false,errors:[{message:'Unresolved reference'}]},error:{message:'Resolve the staged reference'}};
   vm.runInContext("editState.id='workspace';editState.report={revision:'current',ready:false,staged:true,errors:[]};editState.operations=[{id:'remove'}];editState.dirty=false",context);

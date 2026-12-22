@@ -4,7 +4,6 @@ import copy
 from datetime import date,timedelta
 import csv
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -21,7 +20,6 @@ from .editor_schema import ENTITIES,KEYS,KNOWN,REFS,references
 from .editor_store import Store,EditConflict,fields,quote,encode,sha256,load_archive,write_archive
 from .editor_ops import day,date_selection,services,catalog,effective,calendar_edit,consolidate,remove_routes,remove_services,feed_dates
 from .editor_import import Importer
-from .engine import validate_feed
 
 _PUBLISHED=None
 _PUBLISH_LOCK=threading.Lock()
@@ -68,22 +66,6 @@ def dependency_findings(store):
 
 def issue_key(item):
     return json.dumps({key:value for key,value in item.items() if key not in {'records','count'}},sort_keys=True)
-
-
-def validation_signatures(report,store):
-    # CSV line numbers move after deletions. Stable staging row IDs distinguish
-    # surviving pre-existing defects from defects in added/modified records.
-    positions=defaultdict(set)
-    for item in report['findings']:
-        if item.get('file') in store.meta and isinstance(item.get('row'),int):positions[item['file']].add(item['row'])
-    stable={}
-    for name,needed in positions.items():
-        last=max(needed)
-        for number,row in enumerate(store.db.execute(f'SELECT _editor_n FROM {store.table(name)} ORDER BY _editor_n'),2):
-            if number in needed:stable[(name,number)]=row['_editor_n']
-            if number>=last:break
-    return Counter((item['rule_id'],item['severity'],item.get('file'),stable.get((item.get('file'),item.get('row')),item.get('key')),
-                    item.get('observed'),item.get('expected')) for item in report['findings'])
 
 
 def verify_rows(base,work):
@@ -193,13 +175,10 @@ class EditorWorkspace:
         self._preview_state=None
         self.destination=load_archive(destination,self.root/'base.sqlite',progress=progress)
         self.source=load_archive(source,self.root/'source.sqlite',origin='imported',progress=progress) if source else None
-        self.progress('Checking the original GTFS',None)
-        self.baseline_validation=validate_feed(destination,profile='source-inspection',max_findings=None,progress=self.progress).to_dict()
         base=Store(self.root/'base.sqlite')
         try:
             self.progress('Checking original references and duplicate records',None)
             self.baseline_dependencies=dependency_findings(base)
-            self.baseline_signatures=validation_signatures(self.baseline_validation,base)
             active,_=services(base);days=set().union(*active.values())
             self.first_date=min(days) if days else date.today().isoformat()
         finally:base.close()
@@ -309,21 +288,10 @@ class EditorWorkspace:
                     if name not in mandatory and base.count(name)>0 and work.count(name)==0 and work.db.execute('SELECT 1 FROM _changes WHERE file=? AND after IS NULL LIMIT 1',(name,)).fetchone():
                         item=dict(work.meta[name]);item['omit']=True;work.save_meta(name,item)
                 archive={'status':'pending','stored_permissions':'not checked yet','extraction':{'status':'not checked yet'}}
-                validation={'counts':None,'findings':[],'suppressed_findings':0};new_findings=[]
                 if verify:
                     self.progress('Writing the staged ZIP',None);write_archive(work,self.destination['path'],candidate)
                     self.progress('Verifying ZIP contents and permissions',None)
                     archive=verify_archive(candidate,self.destination['path'],work)
-                    self.progress('Validating the corrected export',None)
-                    validation=validate_feed(candidate,profile='source-inspection',max_findings=None,progress=self.progress).to_dict()
-                    previous=self.baseline_signatures;after=validation_signatures(validation,work)
-                    new_counts=after-previous;new_findings=[]
-                    for signature,count in new_counts.items():
-                        new_findings.append({'rule_id':signature[0],'severity':signature[1],'file':signature[2],'stable_row_id':signature[3],'observed':signature[4],'expected':signature[5],'count':count})
-                    serious=[item for item in new_findings if item['severity'] in {'blocker','error'}]
-                    if serious:errors.append({'message':'The edit introduces validation errors. Resolve these before generating output.','details':{'findings':serious}})
-                    if validation.get('suppressed_findings') or self.baseline_validation.get('suppressed_findings'):
-                        errors.append({'message':'The core validator reached its finding limit; a complete defect comparison is unavailable.'})
                 file_changes=[]
                 for name in sorted(set(base.meta)|set(work.meta)):
                     counts={'added':0,'removed':0,'updated':0}
@@ -347,7 +315,7 @@ class EditorWorkspace:
                              'record_actions':dict(Counter(row[0] for row in work.db.execute("SELECT action FROM _crosswalk WHERE namespace<>'import_selection'"))),
                              'files':file_changes,'content_verification':ledger,'archive_verification':archive,
                              'dependencies':{'pre_existing':self.baseline_dependencies,'after':references_after,'introduced':introduced_refs},
-                             'validation':{'profile':'source-inspection','before_counts':self.baseline_validation['counts'],'after_counts':validation['counts'],'introduced':new_findings,'findings':validation['findings'],'suppressed_findings':validation['suppressed_findings']},
+                             'validation':{'status':'not_run','profile':'not_requested','before_counts':None,'after_counts':None,'introduced':[],'findings':[],'suppressed_findings':0},
                              'limitations':self.destination['limitations']+(self.source['limitations'] if self.source else []),
                              'calendar':{'first_date':first,'last_date':last,'changed_dates':changed_days},
                              'inputs':{'destination':self.destination,'source':self.source},'output_sha256':sha256(candidate) if verify else None}

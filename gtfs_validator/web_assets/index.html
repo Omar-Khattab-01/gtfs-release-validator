@@ -68,8 +68,8 @@
         <section class="panel editor-output" id="editor-output-panel" aria-labelledby="editor-output-title" aria-busy="false">
           <div><h3 id="editor-output-title">Create the corrected export</h3><p id="editor-output-status" role="status" aria-live="polite">Review a successful preview first. Download the ZIP and report before closing the application.</p></div>
           <label>New ZIP filename<input type="text" id="editor-output-name" placeholder="Automatically named if blank" aria-describedby="editor-output-name-hint editor-output-name-error"><small id="editor-output-name-hint">Leave blank for an automatic name. The .zip extension is added if needed.</small><small id="editor-output-name-error" role="alert"></small></label>
-          <button type="button" id="editor-generate" disabled>Create verified ZIP</button>
-          <div id="editor-generation-progress" class="editor-generation-progress hidden"><div><span class="editor-output-spinner" aria-hidden="true"></span><strong id="editor-generation-stage" role="status" aria-live="polite">Preparing ZIP creation</strong><span id="editor-generation-counter"></span></div><progress id="editor-generation-meter" max="100" aria-label="Current ZIP generation step"></progress><p>Progress is for the current step. Keep this window open until the ZIP is verified.</p></div>
+          <button type="button" id="editor-generate" disabled>Create ZIP</button>
+<div id="editor-generation-progress" class="editor-generation-progress hidden"><div><span class="editor-output-spinner" aria-hidden="true"></span><strong id="editor-generation-stage" role="status" aria-live="polite">Preparing ZIP creation</strong><span id="editor-generation-counter"></span></div><progress id="editor-generation-meter" max="100" aria-label="Current ZIP generation step"></progress><p id="editor-generation-hint">Progress is for the current step. Keep this window open until the ZIP is verified.</p></div>
           <div id="editor-generation-result" class="editor-generation-result hidden" role="status" aria-live="polite"></div>
           <div id="editor-output-validation" class="editor-output-validation hidden" aria-live="polite"></div>
           <div id="editor-downloads" class="actions"></div>
@@ -291,7 +291,7 @@
         </fieldset>
 </div></dialog>
   <dialog id="evidence-dialog" aria-labelledby="evidence-title"><div class="drawer-header"><button type="button" class="button secondary" id="evidence-back" hidden>Back</button><h2 id="evidence-title">Evidence</h2><button type="button" class="close-button" id="evidence-close" aria-label="Close evidence and return">×</button></div><div id="evidence-body"></div></dialog>
-  <footer><span>GTFS Validator</span><span>Version 0.20.7</span></footer>
+  <footer><span>GTFS Validator</span><span>Version 0.20.8</span></footer>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/missing-reports.js" defer></script>
   <script src="/assets/inspection.js" defer></script>

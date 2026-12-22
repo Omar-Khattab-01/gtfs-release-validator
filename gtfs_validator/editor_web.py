@@ -70,17 +70,27 @@ def generate_worker(task,revision,filename):
             finally:task.workspace.progress_callback=callback
             if not report['ready']:raise EditConflict('The staged changes need resolution. Open Review & download for the conflicting records.',findings=report['errors'])
         artifact=task.workspace.generate(revision,filename,progress=task.generation_update)
-        with task.lock:task.workspace.artifact=previous
-        task.generation_update('Validating the edited export with the main validator')
-        validation,log=editor_validation.validate_output(task.workspace,artifact,task.validation_options,task.original_run_id,task.generation_update)
-        artifact={**artifact,'validation':validation}
         with task.lock:
-            task.workspace.artifact=artifact;task.validation_log=log
-            task.generation.update(status='complete',stage='Edited export ready' if validation['status']=='complete' else 'ZIP ready; validation incomplete',artifact=artifact,error=None,report=task.workspace.report)
+            task.workspace.artifact=artifact;task.validation_log=''
+            task.generation.update(status='complete',stage='ZIP created; edits and archive preservation verified',artifact=artifact,error=None,report=task.workspace.report)
     except Exception as exc:
         with task.lock:
             task.workspace.artifact=previous
             task.generation.update(status='failed',stage='ZIP creation failed',error={'message':str(exc),'details':getattr(exc,'details',{})},report=task.workspace.report)
+
+
+def validate_worker(task,artifact):
+    """Full validation runs only after an explicit request for this ZIP."""
+    try:
+        validation,log=editor_validation.validate_output(task.workspace,artifact,task.validation_options,task.original_run_id,task.generation_update)
+        result={**artifact,'validation':validation}
+        with task.lock:
+            task.workspace.artifact=result;task.validation_log=log
+            task.generation.update(status='complete',stage='Validation complete' if validation['status']=='complete' else 'Validation incomplete',artifact=result,error=None,report=task.workspace.report)
+    except Exception as exc:
+        with task.lock:
+            task.workspace.artifact=artifact
+            task.generation.update(status='failed',stage='Validation failed; the created ZIP is unchanged',artifact=artifact,error={'message':str(exc),'details':getattr(exc,'details',{})})
 
 
 def get(handler,path,query):
@@ -126,7 +136,7 @@ def get(handler,path,query):
         elif command=='output-validation.json':
             if task.generation['status']=='running':raise EditConflict('Edited export validation is still running. Wait for its current log.')
             artifact=workspace.artifact;validation=(artifact or {}).get('validation',{})
-            if not artifact or artifact['revision']!=workspace.revision or not task.validation_log:raise EditConflict('Generate the edited ZIP and its current validation log first')
+            if not artifact or artifact['revision']!=workspace.revision or not task.validation_log:raise EditConflict('Choose Validate corrected export to create a full validation log for this ZIP')
             for key,expected in [('revision',workspace.revision),('sha256',artifact['sha256']),('profile_id',validation.get('profile_id'))]:
                 if value(key) and value(key)!=expected:raise EditConflict('This validation log belongs to a different output or validation profile')
             from pathlib import Path
@@ -163,7 +173,9 @@ def post(handler,path,payload):
         if task.status=='running':raise EditConflict('Wait for the current preview to finish')
         if len(parts)<4:raise EditConflict('Choose a workspace action')
         requested_options=task.validation_options
-        if parts[3]=='generate' and 'validation_options' in payload:
+        if parts[3] in {'generate','validate'} and not task.workspace:raise EditConflict('Open a valid editing workspace first')
+        if parts[3]=='validate' and (not task.workspace.artifact or payload.get('sha256')!=task.workspace.artifact['sha256']):raise EditConflict('This validation request belongs to a different ZIP')
+        if parts[3]=='validate' and 'validation_options' in payload:
             if not isinstance(payload['validation_options'],dict):raise EditConflict('Validation options must be an object')
             requested_options=editor_validation.options(task.workspace.destination['path'],{'validation_options':{**task.validation_options,**payload['validation_options']}},role=task.validation_options['role'])
         if task.generation['status']=='running':
@@ -171,9 +183,10 @@ def post(handler,path,payload):
             if isinstance(filename,str):
                 filename=filename.strip()
                 if filename and not filename.lower().endswith('.zip'):filename+='.zip'
-            if parts[3]=='generate' and task.generation_request==(payload.get('revision'),filename,requested_options):
+            if parts[3]=='validate' and task.workspace.artifact:filename=task.workspace.artifact['filename']
+            if parts[3] in {'generate','validate'} and task.generation_request==(parts[3],payload.get('revision'),filename,requested_options):
                 handler._json(202,{'id':task.id,'generation':dict(task.generation)});return
-            handler._json(409,{'error':'ZIP generation is in progress. Wait for it to finish before changing the workspace.'});return
+            handler._json(409,{'error':'An output operation is in progress. Wait for it to finish before changing the workspace.'});return
         if parts[3]=='close':
             with LOCK:TASKS.pop(task.id,None)
             if task.workspace:task.workspace.folder.cleanup()
@@ -194,9 +207,18 @@ def post(handler,path,payload):
             task.workspace.output_filename(revision,filename)
             filename=filename.strip()
             if filename and not filename.lower().endswith('.zip'):filename+='.zip'
-            task.validation_options=requested_options
-            task.generation_request=(revision,filename,dict(requested_options))
-            task.generation={'status':'running','stage':'Preparing ZIP creation','completed_bytes':None,'total_bytes':None,'error':None,'revision':revision,'filename':filename}
+            task.generation_request=('generate',revision,filename,dict(requested_options))
+            task.generation={'status':'running','action':'generate','stage':'Preparing ZIP creation','completed_bytes':None,'total_bytes':None,'error':None,'revision':revision,'filename':filename}
             threading.Thread(target=generate_worker,args=(task,revision,filename),daemon=True).start()
+            handler._json(202,{'id':task.id,'generation':dict(task.generation)});return
+        if parts[3]=='validate':
+            artifact=task.workspace.artifact;revision=payload.get('revision')
+            if not artifact or revision!=task.workspace.revision or artifact['revision']!=revision:raise EditConflict('Create the current edited ZIP before running validation')
+            if payload.get('sha256')!=artifact['sha256']:raise EditConflict('This validation request belongs to a different ZIP')
+            task.validation_options=requested_options;task.validation_log=''
+            artifact={key:value for key,value in artifact.items() if key!='validation'};task.workspace.artifact=artifact
+            task.generation_request=('validate',revision,artifact['filename'],dict(requested_options))
+            task.generation={'status':'running','action':'validate','stage':'Starting optional export validation','completed_bytes':None,'total_bytes':None,'error':None,'revision':revision,'filename':artifact['filename']}
+            threading.Thread(target=validate_worker,args=(task,artifact),daemon=True).start()
             handler._json(202,{'id':task.id,'generation':dict(task.generation)});return
     raise EditConflict('Unknown workspace action')

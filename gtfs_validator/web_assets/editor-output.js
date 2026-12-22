@@ -1,5 +1,5 @@
 /* ZIP creation has its own visible state beside the output controls. */
-Object.assign(editState,{generating:false,outputNameError:'',lastArtifact:null});
+Object.assign(editState,{generating:false,outputAction:'',outputNameError:'',lastArtifact:null});
 
 function editResetOutput(){editState.lastArtifact=null;editState.outputNameError='';editElement('output-name').value='';editElement('generation-result').classList.add('hidden');editElement('downloads').replaceChildren();if(typeof editInvalidateValidation==='function')editInvalidateValidation();editValidateOutputName();}
 function editOutputName(value){
@@ -21,13 +21,17 @@ function editValidateOutputName(){
 }
 editElement('output-name').addEventListener('input',editValidateOutputName);
 function editOutputBusy(busy){
+  const validating=editState.outputAction==='validate';
   editElement('output-panel').setAttribute('aria-busy',String(!!editState.generating));
   editElement('output-name').disabled=busy;
-  editElement('generate').textContent=editState.generating?'Creating verified ZIP…':'Create verified ZIP';
+  editElement('generate').textContent=editState.generating&&!validating?'Creating ZIP…':'Create ZIP';
+  editElement('generation-meter').setAttribute('aria-label',validating?'Current export validation step':'Current ZIP generation step');
+  editElement('generation-hint').textContent=validating?'Progress is for the current validation step. The created ZIP remains available to download.':'Progress is for the current step. Keep this window open until the ZIP is verified.';
+  const validate=document.querySelector('#editor-validate-output');if(validate)validate.disabled=busy;
   editElement('generation-progress').classList.toggle('hidden',!editState.generating);
 }
 function editOutputProgress(data){
-  const stage=data.stage||'Creating verified ZIP';editElement('generation-stage').textContent=stage;
+  const stage=data.stage||'Creating ZIP';editElement('generation-stage').textContent=stage;
   const meter=editElement('generation-meter');const total=data.total_bytes;const completed=data.completed_bytes;
   if(Number.isFinite(total)&&total>0&&Number.isFinite(completed)){
     meter.setAttribute('value',String(Math.min(100,Math.max(0,completed/total*100))));
@@ -46,21 +50,21 @@ function editOutputResult(state,title,message){
 }
 function editOutputArtifact(artifact){
   editState.lastArtifact=artifact;
-  editElement('downloads').innerHTML=`<a class="button" href="/api/editors/${editState.id}/output.zip?revision=${encodeURIComponent(artifact.revision)}" download>Download ${editEscape(artifact.filename)}</a><button type="button" class="button secondary" id="editor-validate-output">Open corrected export in validator</button>`;
+  editElement('downloads').innerHTML=`<a class="button" href="/api/editors/${editState.id}/output.zip?revision=${encodeURIComponent(artifact.revision)}" download>Download ${editEscape(artifact.filename)}</a><button type="button" class="button secondary" id="editor-validate-output">Validate corrected export</button>`;
   if(typeof editRenderOutputValidation==='function')editRenderOutputValidation(artifact);
-  document.querySelector('#editor-validate-output').addEventListener('click',()=>{if(artifact.validation?.run_id&&typeof editOpenOutputLog==='function'){editOpenOutputLog(artifact.validation);return;}for(const id of ['clevercad-path','hastus-path','rail-path'])document.getElementById(id).value='';document.querySelector('#final-path').value=artifact.path;document.querySelector('#return-validator').click();document.querySelector('#run-form').requestSubmit();});
+  document.querySelector('#editor-validate-output').addEventListener('click',()=>editValidateOutput(artifact));
 }
 async function editGenerate(){
   if(editState.busy||editState.generating)return;
   try{
     if(editState.dirty||!editCanGenerate())throw Error('Preview the current operations successfully before creating the ZIP.');
     const revision=editState.report.revision;const name=editValidateOutputName();if(name.error)throw Error(name.error);
-    editState.generating=true;editBusy(true);editElement('generation-result').classList.add('hidden');
+    editState.generating=true;editState.outputAction='generate';editBusy(true);editElement('generation-result').classList.add('hidden');
     editOutputProgress({stage:'Preparing ZIP creation'});
     editElement('generation-progress').scrollIntoView({block:'nearest'});
     editElement('output-status').textContent=name.name?`Creating ${name.name}…`:'Creating a verified ZIP from the reviewed changes…';
     editElement('status').textContent='Creating the corrected export. Progress appears in the output panel.';
-    const started=await editFetch('/'+editState.id+'/generate',{revision,filename:name.name,...(typeof editValidationOptions==='function'?{validation_options:editValidationOptions()}:{})});
+    const started=await editFetch('/'+editState.id+'/generate',{revision,filename:name.name});
     // Older local servers return the artifact directly. They still get an
     // immediate indeterminate indicator and an explicit completion message.
     let artifact=started.path?started:null;
@@ -74,17 +78,15 @@ async function editGenerate(){
       editOutputProgress(data);await new Promise(resolve=>setTimeout(resolve,400));
     }
     if(artifact.revision!==revision||editState.dirty||editState.report.revision!==revision)throw Error('The ZIP belongs to an earlier preview. Preview the current staged changes before creating another ZIP.');
-    editOutputArtifact(artifact);const validation=artifact.validation;
-    const state=validation?.status==='incomplete'?'failed':validation?.decision&&!validation.decision.startsWith('ELIGIBLE')?'review':'complete';
-    const title=validation?.status==='incomplete'?'ZIP created — validation incomplete':state==='review'?'ZIP created — validation needs review':validation?'ZIP created and validated':'ZIP created and verified';
-    editOutputResult(state,title,artifact.filename);
-    editElement('output-status').textContent='Ready to download. Save the ZIP and report before closing the application.';
-    editElement('status').textContent=validation?.status==='incomplete'?`ZIP ready; validation incomplete: ${artifact.filename}`:`ZIP ready: ${artifact.filename} · ${validation?.decision||'archive verified'}`;
+    editOutputArtifact(artifact);
+    editOutputResult('complete','ZIP created',artifact.filename);
+    editElement('output-status').textContent='Ready to download. Edits and original ZIP packaging have been verified.';
+    editElement('status').textContent=`ZIP ready: ${artifact.filename}`;
   }catch(error){
     const previous=editState.lastArtifact?` Previous verified ZIP remains available: ${editState.lastArtifact.filename}.`:'';
     editOutputResult('failed','ZIP could not be created',error.message+previous);
     editElement('output-status').textContent='Your staged changes are intact. Correct the issue and try again.';
     editElement('status').textContent=error.message;
-  }finally{editState.generating=false;editBusy(false);editValidateOutputName();}
+  }finally{editState.generating=false;editState.outputAction='';editBusy(false);editValidateOutputName();}
 }
 editElement('generate').addEventListener('click',editGenerate);
